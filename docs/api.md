@@ -1,6 +1,6 @@
 # API 与运行机制
 
-[返回使用指南](README.md) · [LLM 后端配置](llm-configuration.md)
+[返回使用指南](README.md) · [外部项目接入教程](integration-guide.md) · [LLM 后端配置](llm-configuration.md)
 
 ## 初始化
 
@@ -11,18 +11,21 @@
 | `llm_backend` / `llm_model` | `openai` / `gpt-4o-mini` | 选择元数据提取和演化所用的后端及模型，可被配置文件覆盖 |
 | `api_key` / `config_path` | `None` / `None` | 提供服务凭据或指定 JSON 配置路径 |
 | `sglang_host` / `sglang_port` | `http://localhost` / `30000` | SGLang 服务地址 |
-| `evo_threshold` | `100` | 累计每发生这么多次 `should_evolve` 为真的演化，就从内存笔记重建一次检索索引；不是开始演化所需的笔记数，应传正整数 |
+| `evo_threshold` | `100` | 当前实例累计每发生这么多次 `should_evolve` 为真的演化，就从 SQLite 重建一次检索索引；不是开始演化所需的笔记数，应传正整数 |
 | `model_name` | `None` | 旧版嵌入模型参数，已弃用，传值会触发弃用警告且不影响检索 |
+| `db_path` | `AGENTIC_MEMORY_DB_PATH` 或 `memory.db` | SQLite 文件路径，显式传参优先。父目录需已存在；不支持空路径、`:memory:` 或 SQLite URI |
+
+启动时从 SQLite 恢复 BM25 语料，不调用 LLM。用完后调用 `close()`，或用 `with AgenticMemorySystem(db_path="./memory.db") as memory:` 自动关闭连接。重启时使用相同文件路径即可恢复数据。
 
 ## 写入与管理
 
 | 方法 | 返回值与行为 |
 | --- | --- |
 | `add_note(content, time=None, **kwargs)` | 返回笔记 ID。`kwargs` 接受 `MemoryNote` 的其他构造字段；`time` 非 `None` 时覆盖 `timestamp`。使用已有 ID 会替换该 ID 对应的笔记，局部修改应使用 `update` |
-| `read(memory_id)` | 返回当前 `MemoryNote` 对象，找不到时返回 `None`。它不是副本，直接修改对象不会同步索引，请使用 `update` |
+| `read(memory_id)` | 从 SQLite 返回一个 `MemoryNote` 对象，找不到时返回 `None`。直接修改返回的对象不会写入，请使用 `update` |
 | `update(memory_id, **kwargs)` | 找不到返回 `False`；否则更新已有字段并刷新索引，返回 `True`。忽略 `id` 和未知字段。不会重新提取元数据或运行演化；修改正文时可按需一并更新关联元数据 |
 | `delete(memory_id)` | 从存储和索引中删除该笔记，成功为 `True`，不存在为 `False`。不会清理其他笔记中的旧链接，扩展查询会跳过不存在的目标 |
-| `consolidate_memories()` | 从当前笔记重建检索索引，不调用 LLM，也不合并或删除笔记 |
+| `consolidate_memories()` | 从 SQLite 重建当前实例的检索索引，不调用 LLM，也不合并或删除笔记 |
 
 `MemoryNote` 字段：
 
@@ -65,14 +68,14 @@ for hit in memory.search_agentic("Python", k=2):
 
 分数是当前索引内的相对词项相关性，不是概率或语义相似度。没有词项重合、查询为空或仅含标点、索引为空或者 `k <= 0` 时，列表查询返回 `[]`。如果想找却搜不到，优先尝试使用正文或标签中确实出现的词；BM25 不推断同义词。全文没有有效词项且元数据也不可索引的笔记，仍可按 ID 读取。
 
-每次写入、更新或删除可索引内容后，下一次有效查询会按需重建 BM25 对象，并对当前语料打分。当前实现适合进程内使用，没有内置持久化、跨进程共享或并发写入保证；大量笔记或频繁交替读写时，应评估内存和延迟。
+每次成功提交写入后，实例会更新内存语料；下一次有效查询会按需重建 BM25 对象。不同实例的索引不实时同步：其他实例写入后，调用 `consolidate_memories()` 或重新打开实例以刷新索引。同一文件建议只使用一个写入实例；大量笔记或频繁交替读写时，应评估内存和延迟。
 
 ## 记忆演化何时发生
 
 1. `add_note` 创建笔记并按需调用 `analyze_content` 补全元数据。
 2. 在新笔记写入前，用**新笔记的正文**在已有笔记的索引上查找至多 5 条候选。首条笔记或没有命中时跳过演化。
 3. 有候选时才询问 LLM。若返回 `should_evolve=true`，`strengthen` 动作会把建议 ID 添加到新笔记的链接，并替换其标签；`update_neighbor` 动作可以按候选顺序更新历史笔记的上下文和标签，并刷新对应索引。
-4. 保存新笔记、更新索引。演化异常会记录日志，通常不阻止写入。正常返回 ID 不代表模型成功生成了元数据，也不代表一定产生了链接。
+4. 在同一个 SQLite 事务中保存新笔记和被修改的历史笔记，提交成功后更新索引。模型演化异常会记录日志，通常不阻止写入；数据库写入失败则回滚并抛出异常。正常返回 ID 不代表模型成功生成了元数据，也不代表一定产生了链接。
 
 演化发生在新增路径中；`update` 只修改字段和索引，查询只读取索引，不调用模型。
 

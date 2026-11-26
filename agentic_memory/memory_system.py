@@ -1,4 +1,4 @@
-from typing import List, Dict, Optional, Any, Tuple
+from typing import List, Dict, Optional, Any, Tuple, Union
 import uuid
 import warnings
 from datetime import datetime
@@ -6,6 +6,8 @@ from .llm_controller import LLMController
 from .retrievers import BM25Retriever
 import json
 import logging
+import os
+import sqlite3
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +88,8 @@ class AgenticMemorySystem:
                  api_key: Optional[str] = None,
                  sglang_host: str = "http://localhost",
                  sglang_port: int = 30000,
-                 config_path: Optional[str] = None):
+                 config_path: Optional[str] = None,
+                 db_path: Optional[Union[str, os.PathLike]] = None):
         """Initialize the memory system.
 
         Args:
@@ -97,19 +100,47 @@ class AgenticMemorySystem:
             api_key: API key for the LLM service
             sglang_host: Host URL for SGLang server (default: http://localhost)
             sglang_port: Port for SGLang server (default: 30000)
+            db_path: SQLite file path. Defaults to ``AGENTIC_MEMORY_DB_PATH``
+                when set, otherwise ``memory.db`` in the working directory.
         """
-        self.memories = {}
+        path = os.fsdecode(db_path) if db_path is not None else os.environ.get(
+            "AGENTIC_MEMORY_DB_PATH", "memory.db")
+        if path in ("", ":memory:") or path.startswith("file:"):
+            raise ValueError("db_path must point to a persistent SQLite file")
+        self.db_path = os.path.abspath(path)
         if model_name is not None:
             warnings.warn("model_name is ignored because memory retrieval now uses BM25.",
                           DeprecationWarning, stacklevel=2)
-        self.retriever = BM25Retriever()
-
         # Initialize LLM controller
         self.llm_controller = LLMController(
             llm_backend, llm_model, api_key, sglang_host, sglang_port,
             config_path=config_path)
         self.evo_cnt = 0
         self.evo_threshold = evo_threshold
+
+        self._db = sqlite3.connect(self.db_path)
+        self._db.row_factory = sqlite3.Row
+        try:
+            with self._db:
+                self._db.execute("""
+                    CREATE TABLE IF NOT EXISTS memories (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        content TEXT NOT NULL,
+                        keywords TEXT NOT NULL,
+                        links TEXT NOT NULL,
+                        retrieval_count INTEGER,
+                        timestamp TEXT,
+                        last_accessed TEXT,
+                        context TEXT,
+                        evolution_history TEXT NOT NULL,
+                        category TEXT,
+                        tags TEXT NOT NULL
+                    )
+                """)
+            self.consolidate_memories()
+        except BaseException:
+            self.close()
+            raise
 
         # Evolution system prompt
         self._evolution_system_prompt = '''
@@ -142,7 +173,54 @@ class AgenticMemorySystem:
                                     "new_context_neighborhood": ["new context"],
                                     "new_tags_neighborhood": [["tag_1"]]
                                 }}
-                                '''
+                                 '''
+
+    @staticmethod
+    def _note_from_row(row: sqlite3.Row) -> MemoryNote:
+        """Deserialize a database row into the public note object."""
+        fields = dict(row)
+        for key in ("keywords", "links", "evolution_history", "tags"):
+            fields[key] = json.loads(fields[key])
+        # Defaults apply when creating a note, not when restoring stored fields.
+        note = MemoryNote.__new__(MemoryNote)
+        vars(note).update(fields)
+        return note
+
+    def _save_note(self, note: MemoryNote) -> None:
+        """Stage a note in the caller's transaction."""
+        if not isinstance(note.content, str) or (
+                note.context is not None and not isinstance(note.context, str)):
+            raise TypeError("content must be a string and context a string or None")
+        for values in (note.keywords, note.tags):
+            if values is not None and (not isinstance(values, (list, tuple)) or
+                                       not all(isinstance(value, str) for value in values)):
+                raise TypeError("keywords and tags must be sequences of strings or None")
+        self._db.execute("""
+            INSERT INTO memories
+              (id, content, keywords, links, retrieval_count, timestamp,
+               last_accessed, context, evolution_history, category, tags)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              content=excluded.content, keywords=excluded.keywords,
+              links=excluded.links, retrieval_count=excluded.retrieval_count,
+              timestamp=excluded.timestamp, last_accessed=excluded.last_accessed,
+              context=excluded.context, evolution_history=excluded.evolution_history,
+              category=excluded.category, tags=excluded.tags
+        """, (note.id, note.content, json.dumps(note.keywords, ensure_ascii=False),
+              json.dumps(note.links, ensure_ascii=False), note.retrieval_count,
+              note.timestamp, note.last_accessed, note.context,
+              json.dumps(note.evolution_history, ensure_ascii=False), note.category,
+              json.dumps(note.tags, ensure_ascii=False)))
+
+    def close(self) -> None:
+        """Close the SQLite connection."""
+        self._db.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
         
     def analyze_content(self, content: str) -> Dict:            
         """Analyze content using LLM to extract semantic metadata.
@@ -247,9 +325,8 @@ class AgenticMemorySystem:
             # except Exception as e:
             #     print(f"Warning: LLM analysis failed, using default values: {e}")
         
-        evo_label, note = self.process_memory(note)
-        self.memories[note.id] = note
-        self._index_note(note)
+        evo_label, note, neighbors = self._prepare_evolution(note)
+        self._store_notes([*neighbors, note])
         
         if evo_label == True:
             self.evo_cnt += 1
@@ -257,18 +334,27 @@ class AgenticMemorySystem:
                 self.consolidate_memories()
         return note.id
     
-    def _index_note(self, note: MemoryNote):
-        self.retriever.add_document(note.content, {
+    def _store_notes(self, notes: List[MemoryNote]) -> None:
+        with self._db:
+            for note in notes:
+                self._save_note(note)
+        for note in notes:
+            self._index_note(self.retriever, note)
+
+    @staticmethod
+    def _index_note(retriever: BM25Retriever, note: MemoryNote):
+        retriever.add_document(note.content, {
             "keywords": note.keywords,
             "context": note.context,
             "tags": note.tags,
         }, note.id)
 
     def consolidate_memories(self):
-        """Rebuild the BM25 index from the current memory notes."""
-        self.retriever = BM25Retriever()
-        for memory in self.memories.values():
-            self._index_note(memory)
+        """Rebuild the in-memory BM25 corpus from SQLite."""
+        retriever = BM25Retriever()
+        for row in self._db.execute("SELECT * FROM memories ORDER BY rowid"):
+            self._index_note(retriever, self._note_from_row(row))
+        self.retriever = retriever
     
     def find_related_memories(self, query: str, k: int = 5) -> Tuple[str, List[str]]:
         """Find related memories using BM25 retrieval.
@@ -276,9 +362,6 @@ class AgenticMemorySystem:
         Returns:
             Tuple[str, List[str]]: (formatted_memory_string, list_of_memory_ids)
         """
-        if not self.memories:
-            return "", []
-
         try:
             memory_str = ""
             memory_ids = []
@@ -295,8 +378,8 @@ class AgenticMemorySystem:
         memory_str = ""
         for memory, _ in self._search_notes(query, k):
             memory_str += self._format_memory(memory)
-            neighbors = [self.memories[link_id] for link_id in (memory.links or [])
-                         if link_id in self.memories]
+            neighbors = [neighbor for link_id in (memory.links or [])
+                         if (neighbor := self.read(link_id)) is not None]
             for neighbor in neighbors[:k]:
                 memory_str += self._format_memory(neighbor)
         return memory_str
@@ -308,7 +391,7 @@ class AgenticMemorySystem:
                 f"\tmemory tags: {memory.tags}\n")
 
     def read(self, memory_id: str) -> Optional[MemoryNote]:
-        """Retrieve a memory note by its ID.
+        """Retrieve a detached memory note by its ID; use update() to save edits.
         
         Args:
             memory_id (str): ID of the memory to retrieve
@@ -316,7 +399,8 @@ class AgenticMemorySystem:
         Returns:
             MemoryNote if found, None otherwise
         """
-        return self.memories.get(memory_id)
+        row = self._db.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        return self._note_from_row(row) if row is not None else None
     
     def update(self, memory_id: str, **kwargs) -> bool:
         """Update a memory note.
@@ -328,16 +412,15 @@ class AgenticMemorySystem:
         Returns:
             bool: True if update successful
         """
-        if memory_id not in self.memories:
+        note = self.read(memory_id)
+        if note is None:
             return False
-            
-        note = self.memories[memory_id]
         
         # Update fields
         for key, value in kwargs.items():
             if key != "id" and hasattr(note, key):
                 setattr(note, key, value)
-        self._index_note(note)
+        self._store_notes([note])
         
         return True
     
@@ -350,20 +433,20 @@ class AgenticMemorySystem:
         Returns:
             bool: True if memory was deleted, False if not found
         """
-        if memory_id in self.memories:
+        with self._db:
+            deleted = self._db.execute(
+                "DELETE FROM memories WHERE id = ?", (memory_id,)).rowcount > 0
+        if deleted:
             self.retriever.delete_document(memory_id)
-            # Delete from local storage
-            del self.memories[memory_id]
-            return True
-        return False
+        return deleted
     
     def _search_raw(self, query: str, k: int = 5) -> List[Dict[str, Any]]:
         """Return IDs and BM25 relevance scores (higher is better)."""
         return self.retriever.search(query, k)
 
     def _search_notes(self, query: str, k: int) -> List[Tuple[MemoryNote, float]]:
-        return [(self.memories[hit['id']], hit['score']) for hit in self._search_raw(query, k)
-                if hit['id'] in self.memories]
+        return [(note, hit['score']) for hit in self._search_raw(query, k)
+                if (note := self.read(hit['id'])) is not None]
 
     @staticmethod
     def _result_fields(memory: MemoryNote) -> Dict[str, Any]:
@@ -395,7 +478,7 @@ class AgenticMemorySystem:
                 for link_id in memory.links or []:
                     if len(memories) >= k:
                         return memories
-                    neighbor = self.memories.get(link_id)
+                    neighbor = self.read(link_id)
                     if neighbor is not None and link_id not in seen_ids:
                         memories.append(dict(self._result_fields(neighbor), timestamp=neighbor.timestamp,
                                              category=neighbor.category, is_neighbor=True))
@@ -414,15 +497,19 @@ class AgenticMemorySystem:
         Returns:
             Tuple[bool, MemoryNote]: (should_evolve, processed_note)
         """
-        # For first memory or testing, just return the note without evolution
-        if not self.memories:
-            return False, note
+        evolved, note, neighbors = self._prepare_evolution(note)
+        if neighbors:
+            self._store_notes(neighbors)
+        return evolved, note
 
+    def _prepare_evolution(self, note: MemoryNote) -> Tuple[bool, MemoryNote, List[MemoryNote]]:
+        """Evaluate evolution before opening a SQLite write transaction."""
+        neighbors = {}
         try:
             # Get nearest neighbors - now returns actual memory IDs
             neighbors_text, memory_ids = self.find_related_memories(note.content, k=5)
             if not neighbors_text or not memory_ids:
-                return False, note
+                return False, note, []
 
             # Format neighbors for LLM - in this case, neighbors_text is already formatted
 
@@ -507,12 +594,9 @@ class AgenticMemorySystem:
                             for i in range(min(len(memory_ids), len(new_tags_neighborhood))):
                                 memory_id = memory_ids[i]
 
-                                # Skip if memory doesn't exist
-                                if memory_id not in self.memories:
+                                neighbor_memory = neighbors.get(memory_id) or self.read(memory_id)
+                                if neighbor_memory is None:
                                     continue
-
-                                # Get the memory to update
-                                neighbor_memory = self.memories[memory_id]
 
                                 # Update tags
                                 if i < len(new_tags_neighborhood):
@@ -522,15 +606,14 @@ class AgenticMemorySystem:
                                 if i < len(new_context_neighborhood):
                                     neighbor_memory.context = new_context_neighborhood[i]
 
-                                self._index_note(neighbor_memory)
+                                neighbors[memory_id] = neighbor_memory
 
-                return should_evolve, note
+                return should_evolve, note, list(neighbors.values())
                 
-            except (json.JSONDecodeError, KeyError, Exception) as e:
+            except Exception as e:
                 logger.error(f"Error in memory evolution: {str(e)}")
-                return False, note
+                return False, note, []
                 
         except Exception as e:
-            # For testing purposes, catch all exceptions and return the original note
             logger.error(f"Error in process_memory: {str(e)}")
-            return False, note
+            return False, note, []

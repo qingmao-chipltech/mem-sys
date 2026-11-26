@@ -1,5 +1,10 @@
 import json
+import os
+import sqlite3
+import tempfile
 import unittest
+from contextlib import closing
+from pathlib import Path
 from unittest.mock import patch
 from agentic_memory.memory_system import AgenticMemorySystem, MemoryNote
 from datetime import datetime
@@ -15,7 +20,11 @@ class TestAgenticMemorySystem(unittest.TestCase):
             '{"should_evolve": false}' if "nearest neighbors" in prompt
             else '{"keywords": [], "context": "General", "tags": []}'
         )
-        self.memory_system = AgenticMemorySystem()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.db_path = Path(directory.name) / "memory.db"
+        self.memory_system = AgenticMemorySystem(db_path=self.db_path)
+        self.addCleanup(self.memory_system.close)
         
     def test_create_memory(self):
         """Test creating a new memory with complete metadata."""
@@ -306,14 +315,102 @@ class TestAgenticMemorySystem(unittest.TestCase):
 
     def test_legacy_model_name_is_ignored(self):
         with self.assertWarns(DeprecationWarning):
-            memory_system = AgenticMemorySystem(model_name="unused")
-        self.assertEqual(memory_system.search("test"), [])
+            with AgenticMemorySystem(model_name="unused", db_path=self.db_path) as memory_system:
+                self.assertEqual(memory_system.search("test"), [])
 
     def test_memory_systems_keep_separate_indexes(self):
         original = self.memory_system.add_note("Redis")
-        other = AgenticMemorySystem()
-        self.assertEqual(other.search("Redis"), [])
+        with AgenticMemorySystem(db_path=self.db_path.with_name("other.db")) as other:
+            self.assertEqual(other.search("Redis"), [])
         self.assertEqual(self.memory_system.search("Redis")[0]['id'], original)
+
+    def test_reopen_restores_fields_search_and_links(self):
+        linked_id = self.memory_system.add_note("归档", id="archive")
+        note_id = self.memory_system.add_note(
+            "用户偏好", keywords=["报表"], context="月度总结", tags=["自动化"],
+            links=[linked_id], timestamp="202511261200", last_accessed="202511261201",
+            retrieval_count=4, category="习惯", evolution_history=[{"action": "新增"}],
+        )
+        expected = vars(self.memory_system.read(note_id))
+        self.memory_system.close()
+        self.complete.reset_mock()
+
+        with AgenticMemorySystem(db_path=self.db_path) as reopened:
+            self.assertEqual(vars(reopened.read(note_id)), expected)
+            hits = reopened.search_agentic("自动化", k=2)
+            self.assertEqual([hit['id'] for hit in hits], [note_id, linked_id])
+            self.assertTrue(hits[1]['is_neighbor'])
+            reopened.read(note_id).links.clear()
+            self.assertEqual(reopened.read(note_id).links, [linked_id])
+        self.complete.assert_not_called()
+
+    def test_reopen_after_update_and_delete(self):
+        note_id = self.memory_system.add_note("original")
+        removed_id = self.memory_system.add_note("discard")
+        self.assertTrue(self.memory_system.update(note_id, content="revised", context=""))
+        self.assertTrue(self.memory_system.delete(removed_id))
+        self.memory_system.close()
+
+        with AgenticMemorySystem(db_path=self.db_path) as reopened:
+            self.assertEqual(reopened.read(note_id).context, "")
+            self.assertEqual(reopened.search("revised")[0]['id'], note_id)
+            self.assertEqual(reopened.search("original discard"), [])
+            self.assertIsNone(reopened.read(removed_id))
+
+    def test_evolution_and_note_are_committed_together(self):
+        original = self.memory_system.add_note("Redis 缓存", tags=["旧标签"])
+        response = json.dumps({
+            "should_evolve": True, "actions": ["update_neighbor"],
+            "new_tags_neighborhood": [["持久化"]],
+            "new_context_neighborhood": ["数据恢复"],
+        })
+        self.complete.return_value = response
+        self.complete.side_effect = None
+        fields = dict(id="new", keywords=["缓存"], tags=["配置"], context="部署")
+        with closing(sqlite3.connect(self.db_path)) as database, database:
+            database.execute("""
+                CREATE TRIGGER reject_new BEFORE INSERT ON memories WHEN NEW.id = 'new'
+                BEGIN SELECT RAISE(ABORT, 'test write failure'); END
+            """)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.memory_system.add_note("Redis", **fields)
+        self.assertIsNone(self.memory_system.read("new"))
+        self.assertEqual(self.memory_system.read(original).tags, ["旧标签"])
+        self.assertEqual(self.memory_system.search("旧标签")[0]['id'], original)
+        with closing(sqlite3.connect(self.db_path)) as database, database:
+            database.execute("DROP TRIGGER reject_new")
+        self.memory_system.add_note("Redis", **fields)
+        self.memory_system.close()
+
+        with AgenticMemorySystem(db_path=self.db_path) as reopened:
+            self.assertIsNotNone(reopened.read("new"))
+            self.assertEqual(reopened.read(original).context, "数据恢复")
+            self.assertEqual(reopened.search("持久化")[0]['id'], original)
+            self.assertEqual(reopened.search("旧标签"), [])
+
+    def test_database_path_from_environment(self):
+        with patch.dict(os.environ, {"AGENTIC_MEMORY_DB_PATH": str(self.db_path)}):
+            with AgenticMemorySystem() as memory:
+                note_id = memory.add_note("persistent")
+            with AgenticMemorySystem() as memory:
+                self.assertEqual(memory.search("persistent")[0]['id'], note_id)
+        for path in ("", ":memory:", "file::memory:?cache=shared"):
+            with self.assertRaises(ValueError):
+                AgenticMemorySystem(db_path=path)
+
+    def test_default_database_is_persistent(self):
+        previous_directory = os.getcwd()
+        try:
+            os.chdir(self.db_path.parent)
+            with patch.dict(os.environ):
+                os.environ.pop("AGENTIC_MEMORY_DB_PATH", None)
+                with AgenticMemorySystem() as memory:
+                    note_id = memory.add_note("default persistence")
+                self.assertTrue(self.db_path.is_file())
+                with AgenticMemorySystem() as memory:
+                    self.assertEqual(memory.read(note_id).content, "default persistence")
+        finally:
+            os.chdir(previous_directory)
 
 if __name__ == '__main__':
     unittest.main()

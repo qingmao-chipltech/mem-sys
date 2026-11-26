@@ -1,6 +1,8 @@
 # Agentic Memory 使用指南
 
-Agentic Memory（A-MEM）是一个可嵌入 LLM Agent 的 Python 记忆库。它把对话片段、用户偏好或任务记录保存为结构化笔记，通过 BM25 找回相关笔记，供应用组装到后续提示词中。它不是独立的 Agent，也不提供 HTTP 服务或数据库。
+Agentic Memory（A-MEM）是一个可嵌入 LLM Agent 的 Python 记忆库。它把对话片段、用户偏好或任务记录保存为结构化笔记，通过 BM25 找回相关笔记，供应用组装到后续提示词中。它不是独立的 Agent，也不需要启动 HTTP 服务或外部数据库。
+
+**从其他项目接入？** 请从 [外部项目接入教程](integration-guide.md) 开始，了解安装、真实 LLM 配置、跨进程恢复及工具接口封装。
 
 ## 项目功能
 
@@ -10,7 +12,7 @@ Agentic Memory（A-MEM）是一个可嵌入 LLM Agent 的 Python 记忆库。它
 - **记忆演化**：新增笔记与历史笔记有词项重合时，LLM 可以为新笔记建立链接，或更新相关历史笔记的标签和上下文。检索时可选择沿链接补充结果。
 - **多种 LLM 后端**：支持 OpenAI、DeepSeek、OpenRouter、Ollama 和 SGLang。
 
-**数据仅保存在当前实例的内存中。** 新建实例不会继承旧数据，进程退出后数据也不会保留。需要跨进程或跨会话恢复时，请在应用层保存笔记并管理恢复流程。
+**笔记保存在 SQLite，BM25 索引留在内存。** 默认数据库为当前工作目录下的 `memory.db`。重启后打开同一个文件即可恢复笔记和检索；可用 `db_path` 或环境变量 `AGENTIC_MEMORY_DB_PATH` 指定路径。旧版本仅在内存中且未导出的笔记无法恢复。
 
 ## 安装与快速开始
 
@@ -39,7 +41,7 @@ LITELLM_LOCAL_MODEL_COST_MAP=True python -m unittest tests.test_retrievers tests
 ```python
 from agentic_memory.memory_system import AgenticMemorySystem
 
-memory = AgenticMemorySystem()
+memory = AgenticMemorySystem(db_path="./memory.db")
 note_id = memory.add_note(
     "用户偏好用 Python 编写月度数据分析脚本。",
     keywords=["Python", "数据分析"],
@@ -58,9 +60,10 @@ memory.update(note_id, tags=["月度汇总"])
 assert memory.search("月度汇总")[0]["id"] == note_id
 assert memory.delete(note_id)
 assert memory.read(note_id) is None
+memory.close()  # 也可使用 with AgenticMemorySystem(...) as memory:
 ```
 
-上例的首条笔记提供了完整元数据，因此不会发出 LLM 请求，但构造实例时仍会初始化所选后端。若省略元数据，例如 `memory.add_note("用户喜欢用 Pandas 生成汇总表。")`，系统会尝试调用 LLM 补全。即使填写完整，后续新增笔记只要命中历史笔记，也仍可能因演化而调用 LLM。
+如果数据库为空，上例的首条笔记提供了完整元数据，因此不会发出 LLM 请求，但构造实例时仍会初始化所选后端。若省略元数据，例如 `memory.add_note("用户喜欢用 Pandas 生成汇总表。")`，系统会尝试调用 LLM 补全。即使填写完整，新增笔记只要命中历史笔记，也仍可能因演化而调用 LLM。
 
 配置好真实后端后，可按 [LLM 配置说明](../config/README.md#验证真实-llm) 验证首条笔记的元数据提取。
 

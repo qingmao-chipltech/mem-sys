@@ -2,6 +2,8 @@
 
 A novel agentic memory system for LLM agents that can dynamically organize memories in an agentic way.
 
+[外部项目接入教程](docs/integration-guide.md) · [API 参考](docs/api.md)
+
 ## Introduction 🌟
 
 Large Language Model (LLM) agents have demonstrated remarkable capabilities in handling complex real-world tasks through external tool usage. However, to effectively leverage historical experiences, they require sophisticated memory systems. Traditional memory systems, while providing basic storage and retrieval functionality, often lack advanced memory organization capabilities.
@@ -23,7 +25,7 @@ For more details, please refer to our paper: [A-MEM: Agentic Memory for LLM Agen
 ## Key Features ✨
 
 - 🔄 Dynamic memory organization based on Zettelkasten principles
-- 🔍 In-memory BM25 indexing and linking of memories
+- 🔍 SQLite-persisted memories with an in-memory BM25 search index
 - 📝 Comprehensive note generation with structured attributes
 - 🌐 Interconnected knowledge networks
 - 🧬 Continuous memory evolution and refinement
@@ -42,7 +44,7 @@ For more details, please refer to our paper: [A-MEM: Agentic Memory for LLM Agen
 When a new memory is added to the system:
 1. **LLM Analysis**: Automatically analyzes content to generate keywords, context, and tags (if not provided)
 2. **BM25 Retrieval**: Indexes content and generated metadata for lexical relevance search
-3. **In-Memory Storage**: Keeps the searchable memory index in process without a vector database
+3. **Persistent Storage**: Stores notes and metadata in SQLite; only the BM25 search index is kept in process
 4. **Relationship Analysis**: Analyzes historical memories for relevant connections using BM25 scores
 5. **Dynamic Linking**: Establishes meaningful links based on content and metadata similarities
 6. **Memory Evolution**: Enables continuous memory evolution and updates through intelligent analysis
@@ -175,6 +177,23 @@ memory_system.delete(memory_id3)
 
 ### Advanced Features 🌟
 
+#### Persistent storage
+
+By default, notes are saved in `memory.db` in the current working directory.
+Set `AGENTIC_MEMORY_DB_PATH` or pass `db_path` explicitly to control the location.
+Use the same file when reopening the system; SQLite stores all note fields and
+the in-memory BM25 index is rebuilt from it without calling the LLM.
+
+```python
+with AgenticMemorySystem(db_path="./project-memory.db") as memory:
+    results = memory.search("project notes")
+```
+
+Use `update()` to save edits; changing an object returned by `read()` does not
+write to SQLite. Close the instance when finished, or use a `with` block as shown.
+Each instance has its own search index; if another instance writes to the same
+file, call `consolidate_memories()` to refresh it. Use one writer per file.
+
 #### File-based LLM configuration
 
 LLM credentials and endpoints can be kept in `config/llm_config.json` instead
@@ -219,11 +238,13 @@ to keep the default structured-response format.
    - Smart tag assignment for categorization
    - Seamless integration with OpenAI, Ollama, and OpenRouter backends
 
-2. **In-Memory BM25 Retrieval** 📦
+2. **SQLite + In-Memory BM25 Retrieval** 📦
    - Indexes content, keywords, context, and tags without model downloads
    - Returns higher scores for more relevant lexical matches
    - Returns an empty result when no indexed terms match
-   - Search state lives in the current process and is rebuilt with the memory system
+    - Notes survive process restarts in `memory.db` by default
+    - Search state is rebuilt from SQLite when the memory system starts
+    - Configure the database with `db_path="/path/to/memory.db"` or `AGENTIC_MEMORY_DB_PATH`
 
 3. **Memory Evolution** 🧬
    - Automatically analyzes content relationships using LLM-generated metadata

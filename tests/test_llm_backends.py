@@ -1,6 +1,8 @@
 import unittest
 from unittest.mock import Mock, patch, MagicMock
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from agentic_memory.llm_controller import (
     LLMController,
     OpenAIController,
@@ -241,12 +243,16 @@ class TestAgenticMemorySystemWithSGLang(unittest.TestCase):
         mock_post.return_value = mock_response
 
         # Create memory system with SGLang
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
         memory_system = AgenticMemorySystem(
             llm_backend="sglang",
             llm_model="meta-llama/Llama-3.1-8B-Instruct",
             sglang_host="http://localhost",
-            sglang_port=30000
+            sglang_port=30000,
+            db_path=Path(directory.name) / "memory.db",
         )
+        self.addCleanup(memory_system.close)
 
         # Verify SGLang backend is used
         self.assertIsInstance(memory_system.llm_controller.llm, SGLangController)
@@ -255,12 +261,16 @@ class TestAgenticMemorySystemWithSGLang(unittest.TestCase):
         """Test that SGLang parameters are passed correctly to controller"""
         from agentic_memory.memory_system import AgenticMemorySystem
 
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
         memory_system = AgenticMemorySystem(
             llm_backend="sglang",
             llm_model="llama2",
             sglang_host="http://10.0.0.1",
-            sglang_port=9999
+            sglang_port=9999,
+            db_path=Path(directory.name) / "memory.db",
         )
+        self.addCleanup(memory_system.close)
 
         self.assertEqual(memory_system.llm_controller.llm.sglang_host, "http://10.0.0.1")
         self.assertEqual(memory_system.llm_controller.llm.sglang_port, 9999)
