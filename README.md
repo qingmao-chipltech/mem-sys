@@ -42,8 +42,8 @@ For more details, please refer to our paper: [A-MEM: Agentic Memory for LLM Agen
 ## How It Works 🛠️
 
 When a new memory is added to the system:
-1. **LLM Analysis**: Automatically analyzes content to generate keywords, context, and tags (if not provided)
-2. **BM25 Retrieval**: Indexes content and generated metadata for lexical relevance search
+1. **LLM Analysis**: Extracts keywords, context, tags, and category from queries. For new notes, fills missing keywords, context, and tags; category is set manually or left blank.
+2. **BM25 Retrieval**: Ranks notes by matching corresponding metadata fields; falls back to lexical search over content and metadata when query extraction yields no usable fields
 3. **Persistent Storage**: Stores notes and metadata in SQLite; only the BM25 search index is kept in process
 4. **Relationship Analysis**: Analyzes historical memories for relevant connections using BM25 scores
 5. **Dynamic Linking**: Establishes meaningful links based on content and metadata similarities
@@ -113,7 +113,7 @@ memory_system = AgenticMemorySystem(
 )
 
 # Add Memories with Automatic LLM Analysis ✨
-# Simple addition - LLM automatically generates keywords, context, and tags
+# Simple addition - LLM generates keywords, context, and tags; category is left blank
 memory_id1 = memory_system.add_note(
     "Machine learning algorithms use neural networks to process complex datasets and identify patterns."
 )
@@ -128,12 +128,13 @@ print(f"Auto-generated Tags: {memory.tags}")          # e.g., ['artificial intel
 # Partial metadata provision - LLM fills in missing attributes
 memory_id2 = memory_system.add_note(
     content="Python is excellent for data science applications",
-    keywords=["Python", "programming"]  # Provide keywords, LLM will generate context and tags
+    keywords=["Python", "programming"]  # LLM fills in context and tags
 )
 
-# Manual metadata provision - no LLM analysis needed
+# Manual metadata provision - skips LLM metadata extraction for this note
 memory_id3 = memory_system.add_note(
     content="Project meeting notes for Q1 review",
+    category="project management",
     keywords=["meeting", "project", "review"],
     context="Business project management discussion",
     tags=["business", "project", "meeting"],
@@ -141,10 +142,11 @@ memory_id3 = memory_system.add_note(
 )
 
 # BM25 Retrieval with Metadata 🔍
-# Search covers content and generated keywords, context, and tags.
+# The LLM extracts query metadata; BM25 matches it against the corresponding note fields.
 results = memory_system.search("artificial intelligence data processing", k=3)
 for result in results:
     print(f"ID: {result['id']}")
+    print(f"Category: {result['category']}")
     print(f"Content: {result['content']}")
     print(f"Keywords: {result['keywords']}")
     print(f"Tags: {result['tags']}")
@@ -239,7 +241,7 @@ to keep the default structured-response format.
    - Seamless integration with OpenAI, Ollama, and OpenRouter backends
 
 2. **SQLite + In-Memory BM25 Retrieval** 📦
-   - Indexes content, keywords, context, and tags without model downloads
+   - Indexes content, keywords, context, tags, and category without an embedding model
    - Returns higher scores for more relevant lexical matches
    - Returns an empty result when no indexed terms match
     - Notes survive process restarts in `memory.db` by default

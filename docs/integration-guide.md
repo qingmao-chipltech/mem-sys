@@ -2,7 +2,7 @@
 
 [使用指南](README.md) · [API 参考](api.md) · [LLM 后端配置](llm-configuration.md)
 
-Agentic Memory 是一个可嵌入的 **Python 库**，不自带 HTTP 或 MCP 服务。Python 项目可以直接调用 `AgenticMemorySystem`；其他语言或进程外工具可以由宿主项目封装一层 Python 服务，再按自己的协议调用。笔记保存在 SQLite，文本检索使用进程内 BM25；LLM 用于新增笔记时生成元数据和处理记忆演化，不参与检索排序。
+Agentic Memory 是一个可嵌入的 **Python 库**，不自带 HTTP 或 MCP 服务。Python 项目可以直接调用 `AgenticMemorySystem`；其他语言或进程外工具可以由宿主项目封装一层 Python 服务，再按自己的协议调用。笔记保存在 SQLite；LLM 从笔记和查询中提取元数据，检索排序由进程内 BM25 完成。
 
 ## 1. 安装到宿主项目的环境
 
@@ -100,7 +100,7 @@ python memory_example.py recall
 python memory_example.py delete
 ```
 
-`write` 会输出真实模型生成的元数据。`recall` 在另一个进程重新打开 SQLite，通过更新后的标签检索到笔记，验证数据与索引能恢复；该查询无需再次请求模型，但构造实例仍会初始化模型后端。`delete` 删除这条演示笔记，不删除数据库文件。
+`write` 会输出真实模型生成的元数据。`recall` 在另一个进程重新打开 SQLite，调用 LLM 提取查询元数据，再利用恢复的索引检索笔记。`delete` 删除这条演示笔记，不删除数据库文件。
 
 实际接入时，通常让库自动生成 ID，并把返回的 ID 存到业务记录中，以便后续修改或删除。只有需要按固定业务键**整条替换**时才传 `id`：重复 ID 不会创建第二条记录，局部修改请用 `update()`。`read()` 返回独立的 `MemoryNote` 对象，修改它不会写回数据库。
 
@@ -116,7 +116,7 @@ python memory_example.py delete
 | `memory_update` | `id: string` 和允许修改的字段 | `memory.update(note_id, **patch)` | 找不到返回 `False`；不重新调用 LLM。宿主应拒绝未知字段，不依赖库静默忽略。 |
 | `memory_delete` | `id: string` | `memory.delete(note_id)` | 找不到返回 `False`；删除不会清理其他笔记的旧链接。 |
 
-`search()` 的每条结果是包含 `id`、`content`、`context`、`keywords`、`tags`、`score` 的字典。`score` 是当前语料上的 BM25 排序分数，不是置信度。若要沿链接补充上下文，可改用 `search_agentic(query, k=...)`；它先返回直接命中，剩余名额补充一跳链接，链接结果以 `is_neighbor=True` 标记且**没有** `score`。详细字段和兼容文本接口见 [API 参考](api.md#查询接口)。
+`search()` 的每条结果是包含 `id`、`content`、`context`、`keywords`、`tags`、`category`、`score` 的字典。`score` 是当前语料上的 BM25 排序分数，不是置信度。若要沿链接补充上下文，可改用 `search_agentic(query, k=...)`；它先返回直接命中，剩余名额补充一跳链接，链接结果以 `is_neighbor=True` 标记且**没有** `score`。详细字段和兼容文本接口见 [API 参考](api.md#查询接口)。
 
 在 Agent 中，可以把用户当前任务的关键词交给 `memory_search`，选取少量相关 `content` 作为参考上下文；只把确实需要跨会话保留的偏好或决策交给 `memory_add`。检索结果是参考数据，不应当作系统指令。跨语言封装可从只开放 `memory_add` 和 `memory_search` 开始，确有需要时再开放更新和删除。
 

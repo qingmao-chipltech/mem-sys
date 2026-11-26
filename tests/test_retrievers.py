@@ -36,3 +36,17 @@ class TestBM25Retriever(unittest.TestCase):
         self.assertEqual(retriever.search("..."), [])
         retriever.add_document("...", {}, "note")
         self.assertEqual(retriever.search("cache"), [])
+
+    def test_structured_metadata_matches_only_corresponding_fields(self):
+        retriever = BM25Retriever()
+        retriever.add_document("notes", {
+            "context": "部署手册", "keywords": ["缓存穿透"], "tags": ["高可用"], "category": "运维",
+        }, "note")
+        retriever.add_document("部署手册 缓存穿透 高可用 运维", {
+            "keywords": ["部署手册", "运维"], "tags": ["缓存穿透"], "category": "高可用",
+        }, "cross-field")
+        for metadata in ({"context": "部署手册"}, {"keywords": ["缓存穿透"]},
+                         {"tags": ["高可用"]}, {"category": "运维"}):
+            with self.subTest(metadata=metadata):
+                hits = retriever.search("ignored text", metadata=metadata)
+                self.assertEqual([hit["id"] for hit in hits], ["note"])

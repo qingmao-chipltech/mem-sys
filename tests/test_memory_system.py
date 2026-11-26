@@ -293,7 +293,8 @@ class TestAgenticMemorySystem(unittest.TestCase):
     def test_no_lexical_match_skips_evolution(self):
         self.memory_system.add_note("Redis", keywords=["cache"], tags=["database"], context="infra")
         self.complete.reset_mock()
-        self.memory_system.add_note("Python", keywords=["code"], tags=["language"], context="scripting")
+        self.memory_system.add_note("Python", keywords=["code"], tags=["language"],
+                                    context="scripting", category="software")
         self.complete.assert_not_called()
         self.assertEqual(self.memory_system.search("unrelated"), [])
         self.assertEqual(self.memory_system.search_agentic("unrelated"), [])
@@ -308,7 +309,10 @@ class TestAgenticMemorySystem(unittest.TestCase):
             "new_tags_neighborhood": [["持久化"]],
             "new_context_neighborhood": ["数据恢复"],
         })]
-        self.memory_system.add_note("Redis", keywords=["缓存"], tags=["配置"], context="部署")
+        self.memory_system.add_note("Redis", keywords=["缓存"], tags=["配置"],
+                                    context="部署", category="运维")
+        self.complete.side_effect = None
+        self.complete.return_value = "{}"
         self.assertEqual(self.memory_system.search("持久化")[0]['id'], original)
         self.assertEqual(self.memory_system.search("数据恢复")[0]['id'], original)
         self.assertEqual(self.memory_system.search("旧标签"), [])
@@ -337,12 +341,13 @@ class TestAgenticMemorySystem(unittest.TestCase):
 
         with AgenticMemorySystem(db_path=self.db_path) as reopened:
             self.assertEqual(vars(reopened.read(note_id)), expected)
+            self.complete.assert_not_called()
             hits = reopened.search_agentic("自动化", k=2)
             self.assertEqual([hit['id'] for hit in hits], [note_id, linked_id])
             self.assertTrue(hits[1]['is_neighbor'])
             reopened.read(note_id).links.clear()
             self.assertEqual(reopened.read(note_id).links, [linked_id])
-        self.complete.assert_not_called()
+        self.complete.assert_called_once()
 
     def test_reopen_after_update_and_delete(self):
         note_id = self.memory_system.add_note("original")
@@ -366,7 +371,7 @@ class TestAgenticMemorySystem(unittest.TestCase):
         })
         self.complete.return_value = response
         self.complete.side_effect = None
-        fields = dict(id="new", keywords=["缓存"], tags=["配置"], context="部署")
+        fields = dict(id="new", keywords=["缓存"], tags=["配置"], context="部署", category="运维")
         with closing(sqlite3.connect(self.db_path)) as database, database:
             database.execute("""
                 CREATE TRIGGER reject_new BEFORE INSERT ON memories WHEN NEW.id = 'new'
@@ -397,6 +402,69 @@ class TestAgenticMemorySystem(unittest.TestCase):
         for path in ("", ":memory:", "file::memory:?cache=shared"):
             with self.assertRaises(ValueError):
                 AgenticMemorySystem(db_path=path)
+
+    def test_llm_query_metadata_ranks_by_category(self):
+        fields = dict(context="月度简报", keywords=["汇总"], tags=["模板"])
+        other = self.memory_system.add_note("笔记甲", **fields, category="行政")
+        target = self.memory_system.add_note("笔记乙", **fields, category="财务")
+        self.complete.reset_mock()
+        self.complete.side_effect = None
+        self.complete.return_value = json.dumps({**fields, "category": "财务"})
+
+        hits = self.memory_system.search("我想找之前那份资料", k=2)
+        self.assertEqual([hit["id"] for hit in hits], [target, other])
+        self.assertGreater(hits[0]["score"], hits[1]["score"])
+        self.assertEqual(hits[0]["category"], "财务")
+        self.complete.assert_called_once()
+        self.assertIn("我想找之前那份资料", self.complete.call_args.args[0])
+        schema = self.complete.call_args.kwargs["response_format"]["json_schema"]["schema"]
+        self.assertEqual(set(schema["required"]), {"context", "keywords", "tags", "category"})
+        self.assertEqual(self.memory_system.search_agentic("我想找之前那份资料", k=1)[0]["id"], target)
+
+    def test_note_without_category_ignores_llm_category(self):
+        self.complete.side_effect = None
+        self.complete.return_value = '{"tags":["模板"],"category":"财务"}'
+        note_id = self.memory_system.add_note("笔记")
+        note = self.memory_system.read(note_id)
+        self.assertEqual(note.category, "")
+        self.assertEqual(note.tags, ["模板"])
+        schema = self.complete.call_args.kwargs["response_format"]["json_schema"]["schema"]
+        self.assertEqual(set(schema["properties"]), {"context", "keywords", "tags"})
+        self.assertNotIn("category", self.complete.call_args.args[0])
+        self.complete.return_value = '{"category":"财务"}'
+        self.assertEqual(self.memory_system.search("找资料"), [])
+
+    def test_missing_category_alone_does_not_trigger_extraction(self):
+        note_id = self.memory_system.add_note("笔记", context="简报", keywords=["汇总"], tags=["模板"])
+        self.assertEqual(self.memory_system.read(note_id).category, "")
+        self.complete.assert_not_called()
+
+    def test_manual_category_is_searchable_after_update_and_reopen(self):
+        self.complete.side_effect = None
+        self.complete.return_value = '{"category":"行政"}'
+        note_id = self.memory_system.add_note("笔记", category="财务")
+        self.assertEqual(self.memory_system.read(note_id).category, "财务")
+        self.complete.return_value = '{"category":"财务"}'
+        self.assertEqual(self.memory_system.search("找资料")[0]["id"], note_id)
+        self.memory_system.update(note_id, category="行政")
+        self.assertEqual(self.memory_system.search("找资料"), [])
+        self.complete.return_value = '{"category":"行政"}'
+        with AgenticMemorySystem(db_path=self.db_path) as reopened:
+            self.assertEqual(reopened.search("找资料")[0]["id"], note_id)
+
+    def test_query_extraction_failure_falls_back_to_text(self):
+        note_id = self.memory_system.add_note("Redis")
+        for response in ("[]", "not json", '{"context":3,"keywords":"bad","tags":[null]}'):
+            with self.subTest(response=response):
+                self.complete.side_effect = None
+                self.complete.return_value = response
+                self.assertEqual(self.memory_system.search("Redis")[0]["id"], note_id)
+        self.complete.side_effect = RuntimeError("unavailable")
+        self.assertEqual(self.memory_system.search("Redis")[0]["id"], note_id)
+        self.complete.reset_mock()
+        self.assertEqual(self.memory_system.search("..."), [])
+        self.assertEqual(self.memory_system.search("Redis", k=0), [])
+        self.complete.assert_not_called()
 
     def test_default_database_is_persistent(self):
         previous_directory = os.getcwd()
