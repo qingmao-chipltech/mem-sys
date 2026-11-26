@@ -2,7 +2,7 @@
 
 A novel agentic memory system for LLM agents that can dynamically organize memories in an agentic way.
 
-[外部项目接入教程](docs/integration-guide.md) · [API 参考](docs/api.md)
+[命令行使用指南](docs/README.md#交互式命令行) · [外部项目接入教程](docs/integration-guide.md) · [API 参考](docs/api.md)
 
 ## Introduction 🌟
 
@@ -61,23 +61,20 @@ git clone https://github.com/agiresearch/A-mem.git
 cd A-mem
 ```
 
-2. Install dependencies:
-Create and activate a virtual environment (recommended):
+2. Install the project and its locked dependencies with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 ```bash
-python -m venv .venv
-source .venv/bin/activate  # On Windows, use: .venv\Scripts\activate
+uv sync --locked
 ```
 
-Install the package:
+3. Configure an [LLM backend](docs/llm-configuration.md), then open the interactive CLI. The CLI checks that the model responds before opening the session:
+
 ```bash
-pip install .
-```
-For development, you can install it in editable mode:
-```bash
-pip install -e .
+uv run --locked agentic-memory --db-path ./memory.db
 ```
 
-3. Usage Examples 💡
+Run `help` at the `memory>` prompt. Use ↑ / ↓ to recall commands from the current session. See the [CLI guide](docs/README.md#交互式命令行) for examples.
+
+### Python Usage Examples 💡
 
 Here's how to use the Agentic Memory system for basic operations:
 
@@ -134,10 +131,10 @@ memory_id2 = memory_system.add_note(
 # Manual metadata provision - skips LLM metadata extraction for this note
 memory_id3 = memory_system.add_note(
     content="Project meeting notes for Q1 review",
-    category="project management",
     keywords=["meeting", "project", "review"],
     context="Business project management discussion",
     tags=["business", "project", "meeting"],
+    category="project management",
     timestamp="202503021500"  # YYYYMMDDHHmm format
 )
 
@@ -146,10 +143,10 @@ memory_id3 = memory_system.add_note(
 results = memory_system.search("artificial intelligence data processing", k=3)
 for result in results:
     print(f"ID: {result['id']}")
-    print(f"Category: {result['category']}")
     print(f"Content: {result['content']}")
     print(f"Keywords: {result['keywords']}")
     print(f"Tags: {result['tags']}")
+    print(f"Category: {result['category']}")
     print(f"Relevance Score: {result.get('score', 'N/A')}")
     print("---")
 
@@ -184,7 +181,7 @@ memory_system.delete(memory_id3)
 By default, notes are saved in `memory.db` in the current working directory.
 Set `AGENTIC_MEMORY_DB_PATH` or pass `db_path` explicitly to control the location.
 Use the same file when reopening the system; SQLite stores all note fields and
-the in-memory BM25 index is rebuilt from it without calling the LLM.
+the in-memory BM25 index is rebuilt locally after the startup LLM check.
 
 ```python
 with AgenticMemorySystem(db_path="./project-memory.db") as memory:
@@ -269,22 +266,15 @@ to keep the default structured-response format.
 
 #### Setting up SGLang Backend
 
-SGLang provides ultra-fast local inference. To use it:
-
-1. Install SGLang:
+SGLang provides ultra-fast local inference. Run the server separately from the memory project's dependencies:
 ```bash
-pip install "sglang[all]"
-```
-
-2. Launch SGLang server:
-```bash
-python -m sglang.launch_server \
+uv run --no-project --with 'sglang[all]' python -m sglang.launch_server \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --host 0.0.0.0 \
     --port 30000
 ```
 
-3. Use in your code:
+Then connect from your code:
 ```python
 memory_system = AgenticMemorySystem(
     llm_backend="sglang",

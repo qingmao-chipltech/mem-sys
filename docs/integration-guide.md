@@ -6,10 +6,10 @@ Agentic Memory 是一个可嵌入的 **Python 库**，不自带 HTTP 或 MCP 服
 
 ## 1. 安装到宿主项目的环境
 
-从宿主项目目录执行，确保使用的是宿主项目运行时的 Python。将路径替换为本项目的源码目录（生产环境建议固定已验证的 Git 提交或使用由该提交构建的 wheel）。
+在使用 uv 管理的宿主项目目录中执行。将路径替换为本项目的源码目录（生产环境建议固定已验证的 Git 提交或使用由该提交构建的 wheel）。
 
 ```bash
-python -m pip install /path/to/mem-sys
+uv add /path/to/mem-sys
 ```
 
 示例不依赖本仓库的 `tmp/` 目录，也不要求在本仓库根目录运行。
@@ -95,9 +95,9 @@ if __name__ == "__main__":
 ```
 
 ```bash
-python memory_example.py write
-python memory_example.py recall
-python memory_example.py delete
+uv run --locked python memory_example.py write
+uv run --locked python memory_example.py recall
+uv run --locked python memory_example.py delete
 ```
 
 `write` 会输出真实模型生成的元数据。`recall` 在另一个进程重新打开 SQLite，调用 LLM 提取查询元数据，再利用恢复的索引检索笔记。`delete` 删除这条演示笔记，不删除数据库文件。

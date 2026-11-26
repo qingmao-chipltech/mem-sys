@@ -20,7 +20,11 @@ dependencies = [
     "litellm>=1.16.11",
     "openai>=1.3.7",
     "requests>=2.31.0",
+    "prompt-toolkit>=3.0.48,<4",
 ]
+
+[project.scripts]
+agentic-memory = "agentic_memory.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

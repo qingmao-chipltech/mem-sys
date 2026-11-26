@@ -23,12 +23,12 @@ deepseek = AgenticMemorySystem(llm_backend="deepseek", llm_model="deepseek-chat"
 router = AgenticMemorySystem(llm_backend="openrouter", llm_model="openai/gpt-4o-mini")
 ```
 
-DeepSeek 示例如果需要 `json_object`，请按下节使用 JSON 配置。对本地 Ollama，安装额外的 Python 包（`python -m pip install ollama`），启动 Ollama 服务并执行 `ollama pull llama2`，然后使用 `AgenticMemorySystem(llm_backend="ollama", llm_model="llama2")`。
+DeepSeek 示例如果需要 `json_object`，请按下节使用 JSON 配置。对本地 Ollama，启动 Ollama 服务并执行 `ollama pull llama2`，然后用 `uv run --locked --with ollama python your_script.py` 运行使用 `AgenticMemorySystem(llm_backend="ollama", llm_model="llama2")` 的脚本。使用 CLI 时同样可在 `uv run` 中加上 `--with ollama`。
 
-SGLang 在服务端安装（例如 `python -m pip install 'sglang[all]'`）并启动模型，具体硬件及下载权限由选用的模型决定：
+用 uv 单独启动 SGLang 服务，不将服务端依赖加入记忆项目；具体硬件及下载权限由选用的模型决定：
 
 ```bash
-python -m sglang.launch_server \
+uv run --no-project --with 'sglang[all]' python -m sglang.launch_server \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --host 127.0.0.1 --port 30000
 ```
@@ -74,7 +74,7 @@ memory = AgenticMemorySystem(
 
 ## 常见问题
 
-- **初始化时提示缺少 API Key**：检查最终选择的后端、环境变量名及 JSON 中是否留有占位值。手动提供笔记元数据不会跳过后端初始化。若只想验证检索，请运行[离线测试](README.md#不配置模型验证检索)。
+- **初始化时提示缺少 API Key**：检查最终选择的后端、环境变量名及 JSON 中是否留有占位值。手动提供笔记元数据不会跳过后端初始化。若只想验证检索，请运行[使用模拟模型的测试](README.md#使用模拟模型运行测试)。
 - **服务返回 400，提示不支持 `response_format`**：OpenAI/DeepSeek 默认发送 `json_schema`；若接口支持 JSON Object 模式，在 `providers.<backend>` 中设为 `"response_format": "json_object"`。此设置同时作用于元数据提取和演化；它要求模型返回 JSON 对象，不会替你验证字段是否齐全。
 - **笔记写入成功，但没有生成元数据或链接**：元数据提取遇到调用异常或无效 JSON 时会使用默认值；部分后端调用失败时会返回字段为空的对象，此时 `context` 可能是空字符串。请检查模型名、服务地址、凭据和结构化输出支持。演化还要求新笔记正文能命中已有笔记；没有命中时不发起演化请求。
 - **新增笔记时报 `AttributeError`，提示没有 `.get()`**：检查模型是否返回了能解析但不是对象的 JSON（例如 `[]`）。当前实现不会对此回退，笔记也不会写入。请改用能返回预期 JSON 对象的模型或端点。

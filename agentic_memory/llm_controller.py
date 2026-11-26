@@ -2,7 +2,6 @@ from typing import Dict, Optional, Literal, Any
 import os
 import json
 from abc import ABC, abstractmethod
-from litellm import completion
 import requests
 
 
@@ -75,7 +74,7 @@ class OpenAIController(BaseLLMController):
                 client_kwargs["base_url"] = base_url
             self.client = OpenAI(**client_kwargs)
         except ImportError:
-            raise ImportError("OpenAI package not found. Install it with: pip install openai")
+            raise ImportError("OpenAI package not found. Sync the project with: uv sync --locked")
 
     def get_completion(self, prompt: str, response_format: dict, temperature: float = 1.0, max_tokens: int = None) -> str:
         if self.response_format_type == "json_object" and response_format:
@@ -108,6 +107,8 @@ class OllamaController(BaseLLMController):
 
     def get_completion(self, prompt: str, response_format: dict, temperature: float = 1.0) -> str:
         try:
+            from litellm import completion
+
             response = completion(
                 model="ollama_chat/{}".format(self.model),
                 messages=[
@@ -220,6 +221,8 @@ class OpenRouterController(BaseLLMController):
             JSON string containing the LLM response.
         """
         try:
+            from litellm import completion
+
             response = completion(
                 model=self.model,
                 messages=[
@@ -274,3 +277,27 @@ class LLMController:
 
     def get_completion(self, prompt: str, response_format: dict = None, temperature: float = 1.0) -> str:
         return self.llm.get_completion(prompt, response_format, temperature)
+
+    def check_available(self) -> None:
+        """Require a valid structured response without sending any stored notes."""
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "health_check",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "properties": {"status": {"type": "string", "enum": ["ok"]}},
+                    "required": ["status"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+        try:
+            response = self.llm.get_completion('Return exactly this JSON object: {"status":"ok"}.',
+                                               response_format=response_format)
+            if json.loads(response) != {"status": "ok"}:
+                raise ValueError("Unexpected health check response")
+        except Exception as exc:
+            # Provider exceptions can contain credentials or raw payloads.
+            raise RuntimeError("LLM 验证失败，请检查模型、凭据和服务地址。") from exc

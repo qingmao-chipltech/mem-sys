@@ -42,17 +42,17 @@ Tests JSON schema formatting specific to SGLang.
 
 ### Run all backend tests:
 ```bash
-python -m unittest tests.test_llm_backends
+uv run --locked python -m unittest tests.test_llm_backends
 ```
 
 ### Run specific test class:
 ```bash
-python -m unittest tests.test_llm_backends.TestSGLangController
+uv run --locked python -m unittest tests.test_llm_backends.TestSGLangController
 ```
 
 ### Run specific test:
 ```bash
-python -m unittest tests.test_llm_backends.TestSGLangController.test_initialization
+uv run --locked python -m unittest tests.test_llm_backends.TestSGLangController.test_initialization
 ```
 
 ## Mock vs Integration Testing
@@ -67,13 +67,13 @@ To test with a real SGLang server:
 
 1. Start SGLang server:
 ```bash
-python -m sglang.launch_server \
+uv run --no-project --with 'sglang[all]' python -m sglang.launch_server \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --host 0.0.0.0 \
     --port 30000
 ```
 
-2. Run integration test:
+2. Save the integration example as a script and run it with `uv run --locked python your_script.py`:
 ```python
 from agentic_memory.memory_system import AgenticMemorySystem
 

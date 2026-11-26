@@ -115,6 +115,7 @@ class AgenticMemorySystem:
         self.llm_controller = LLMController(
             llm_backend, llm_model, api_key, sglang_host, sglang_port,
             config_path=config_path)
+        self.llm_controller.check_available()
         self.evo_cnt = 0
         self.evo_threshold = evo_threshold
 
@@ -370,6 +371,14 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
         """
         row = self._db.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
         return self._note_from_row(row) if row is not None else None
+
+    def list_notes(self, limit: int = 20, offset: int = 0) -> List[MemoryNote]:
+        """Return detached notes, newest insertion first, with pagination."""
+        if limit < 1 or offset < 0:
+            raise ValueError("limit must be positive and offset must be nonnegative")
+        rows = self._db.execute(
+            "SELECT * FROM memories ORDER BY rowid DESC LIMIT ? OFFSET ?", (limit, offset))
+        return [self._note_from_row(row) for row in rows]
     
     def update(self, memory_id: str, **kwargs) -> bool:
         """Update a memory note.

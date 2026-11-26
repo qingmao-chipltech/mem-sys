@@ -238,7 +238,7 @@ class TestAgenticMemorySystemWithSGLang(unittest.TestCase):
         mock_response = Mock()
         mock_response.status_code = 200
         mock_response.json.return_value = {
-            "text": '{"keywords": ["test", "memory"], "context": "Testing SGLang", "tags": ["test"]}'
+            "text": '{"status": "ok"}'
         }
         mock_post.return_value = mock_response
 
@@ -256,8 +256,11 @@ class TestAgenticMemorySystemWithSGLang(unittest.TestCase):
 
         # Verify SGLang backend is used
         self.assertIsInstance(memory_system.llm_controller.llm, SGLangController)
+        mock_post.assert_called_once()
+        self.assertIn('"status":"ok"', mock_post.call_args.kwargs["json"]["text"])
 
-    def test_sglang_parameters_passed_correctly(self):
+    @patch('agentic_memory.llm_controller.SGLangController.get_completion', return_value='{"status":"ok"}')
+    def test_sglang_parameters_passed_correctly(self, complete):
         """Test that SGLang parameters are passed correctly to controller"""
         from agentic_memory.memory_system import AgenticMemorySystem
 
@@ -275,6 +278,18 @@ class TestAgenticMemorySystemWithSGLang(unittest.TestCase):
         self.assertEqual(memory_system.llm_controller.llm.sglang_host, "http://10.0.0.1")
         self.assertEqual(memory_system.llm_controller.llm.sglang_port, 9999)
         self.assertEqual(memory_system.llm_controller.llm.base_url, "http://10.0.0.1:9999")
+        complete.assert_called_once()
+
+    @patch('agentic_memory.llm_controller.SGLangController.get_completion', return_value='{"status":""}')
+    def test_sglang_fallback_cannot_pass_startup_check(self, complete):
+        from agentic_memory.memory_system import AgenticMemorySystem
+
+        with TemporaryDirectory() as directory:
+            db_path = Path(directory) / "memory.db"
+            with self.assertRaisesRegex(RuntimeError, "LLM 验证失败"):
+                AgenticMemorySystem(llm_backend="sglang", db_path=db_path)
+            self.assertFalse(db_path.exists())
+        complete.assert_called_once()
 
 
 class TestSGLangJSONSchemaFormat(unittest.TestCase):

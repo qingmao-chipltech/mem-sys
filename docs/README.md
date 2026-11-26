@@ -16,20 +16,41 @@ Agentic Memory（A-MEM）是一个可嵌入 LLM Agent 的 Python 记忆库。它
 
 ## 安装与快速开始
 
-在项目根目录执行。包元数据声明 Python `>=3.8`；实际可用的依赖版本由包管理器按 Python 版本解析。
+先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，然后在项目根目录执行：
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate  # Windows PowerShell: .venv\Scripts\Activate.ps1
-python -m pip install -e .
+uv sync --locked
 ```
 
-不需要可编辑安装时可用 `python -m pip install .`。如果使用 uv，可执行 `uv sync`，再用 `uv run python ...` 运行下列脚本。
+uv 按 `uv.lock` 同步项目环境，无需手动激活。项目依赖声明在 `pyproject.toml` 中；修改依赖时用 `uv add` 或 `uv remove`，并一并提交 `uv.lock`。
 
-### 不配置模型：验证检索
+### 交互式命令行
+
+先按 [LLM 后端配置](llm-configuration.md) 配置可用的模型，再执行 `uv run --locked agentic-memory --db-path ./project-memory.db`。启动时会发送一条不包含记忆内容的探测请求；如果模型无法正常响应，CLI 不会进入交互界面。使用自定义配置文件时加上 `--config ./config/llm_config.json`。
+
+不传 `--db-path` 时，优先使用 `AGENTIC_MEMORY_DB_PATH`，否则使用当前目录的 `memory.db`。写入立即保存，重启时打开同一文件即可继续操作。
+
+进入 `memory>` 提示符后，可执行以下命令（将示例中的 `ID` 替换为 `add`、`list` 或 `search` 返回的实际 ID）：
+
+```text
+help
+add "用户喜欢用 Python 生成月度报表" --tags "用户偏好,报表"
+list --limit 10 --offset 0
+search "月度报表" -k 3
+show ID
+update ID --content "用户喜欢用 Pandas 生成月度报表" --tags "报表"
+delete ID
+exit
+```
+
+用 `help update` 等命令查看参数；含空格的正文或检索词请加引号。`add` 和 `update` 均接受 `--keywords`、`--tags`、`--context` 和 `--category`；列表字段用英文逗号分隔，`update ID --tags ""` 可以清空标签。删除时需输入 `y` 或 `yes` 确认，直接回车会取消。用 `search --agentic "月度报表"` 可以用已保存的关联笔记补充 BM25 结果。
+
+在交互终端中，按 ↑ 调出较早的命令，按 ↓ 返回较新的命令；可编辑后再按回车执行。历史只保留在本次会话的内存中，不会写入磁盘。新增时，新笔记及匹配的历史笔记可能发送给所配置的 LLM 后端。
+
+### 使用模拟模型运行测试
 
 ```bash
-LITELLM_LOCAL_MODEL_COST_MAP=True python -m unittest tests.test_retrievers tests.test_memory_system -v
+uv run --locked python -m unittest tests.test_cli tests.test_retrievers tests.test_memory_system -v
 ```
 
 这些测试用测试替身代替 LLM，使用真实 BM25 验证排序、中文检索、元数据命中、更新和删除，不需要 API Key 或模型服务。
@@ -63,17 +84,17 @@ assert memory.read(note_id) is None
 memory.close()  # 也可使用 with AgenticMemorySystem(...) as memory:
 ```
 
-如果数据库为空，上例的首条笔记提供了完整元数据，因此不会发出 LLM 请求，但构造实例时仍会初始化所选后端。若省略元数据，例如 `memory.add_note("用户喜欢用 Pandas 生成汇总表。")`，系统会尝试调用 LLM 补全。即使填写完整，新增笔记只要命中历史笔记，也仍可能因演化而调用 LLM。
+构造实例时会验证所选 LLM 后端。若数据库为空且首条笔记提供了完整元数据，这次新增不会额外请求模型。若省略元数据，例如 `memory.add_note("用户喜欢用 Pandas 生成汇总表。")`，系统会调用 LLM 补全。即使填写完整，新增笔记只要命中历史笔记，也仍可能因演化而调用 LLM。
 
 配置好真实后端后，可按 [LLM 配置说明](../config/README.md#验证真实-llm) 验证首条笔记的元数据提取。
 
 ## 开发与验证
 
 ```bash
-LITELLM_LOCAL_MODEL_COST_MAP=True python -m unittest discover -v
+uv run --locked python -m unittest discover -v
 ```
 
-环境变量设置用于让 LiteLLM 使用本地模型价目表；在 PowerShell 中，可先运行 `$env:LITELLM_LOCAL_MODEL_COST_MAP = 'True'`，再运行测试命令。测试覆盖笔记增删改查、BM25 排序与中文检索、演化后的索引更新，以及部分后端行为。外部请求使用模拟，不需要真实凭据或运行中的 SGLang 服务。
+测试覆盖交互式命令行、笔记增删改查、BM25 排序与中文检索、演化后的索引更新，以及部分后端行为。外部请求使用模拟，不需要真实凭据或运行中的 SGLang 服务。
 
 | 位置 | 内容 |
 | --- | --- |
