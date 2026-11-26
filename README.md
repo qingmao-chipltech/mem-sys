@@ -23,7 +23,7 @@ For more details, please refer to our paper: [A-MEM: Agentic Memory for LLM Agen
 ## Key Features ✨
 
 - 🔄 Dynamic memory organization based on Zettelkasten principles
-- 🔍 Intelligent indexing and linking of memories via ChromaDB
+- 🔍 In-memory BM25 indexing and linking of memories
 - 📝 Comprehensive note generation with structured attributes
 - 🌐 Interconnected knowledge networks
 - 🧬 Continuous memory evolution and refinement
@@ -41,9 +41,9 @@ For more details, please refer to our paper: [A-MEM: Agentic Memory for LLM Agen
 
 When a new memory is added to the system:
 1. **LLM Analysis**: Automatically analyzes content to generate keywords, context, and tags (if not provided)
-2. **Enhanced Embedding**: Creates vector embeddings using both content and generated metadata for superior retrieval
-3. **Semantic Storage**: Stores memories in ChromaDB with rich semantic information
-4. **Relationship Analysis**: Analyzes historical memories for relevant connections using enhanced embeddings
+2. **BM25 Retrieval**: Indexes content and generated metadata for lexical relevance search
+3. **In-Memory Storage**: Keeps the searchable memory index in process without a vector database
+4. **Relationship Analysis**: Analyzes historical memories for relevant connections using BM25 scores
 5. **Dynamic Linking**: Establishes meaningful links based on content and metadata similarities
 6. **Memory Evolution**: Enables continuous memory evolution and updates through intelligent analysis
 
@@ -83,15 +83,14 @@ Here's how to use the Agentic Memory system for basic operations:
 from agentic_memory.memory_system import AgenticMemorySystem
 
 # Initialize the memory system with OpenAI 🚀
+# `model_name` is accepted for backward compatibility but is deprecated and ignored.
 memory_system = AgenticMemorySystem(
-    model_name='all-MiniLM-L6-v2',  # Embedding model for ChromaDB
     llm_backend="openai",           # LLM backend (openai/ollama/sglang/openrouter)
     llm_model="gpt-4o-mini"         # LLM model name
 )
 
 # OR initialize with SGLang for faster local inference 🚀
 memory_system = AgenticMemorySystem(
-    model_name='all-MiniLM-L6-v2',
     llm_backend="sglang",           # Use SGLang backend
     llm_model="meta-llama/Llama-3.1-8B-Instruct",  # Your local model
     sglang_host="http://localhost", # SGLang server host
@@ -100,7 +99,6 @@ memory_system = AgenticMemorySystem(
 
 # OR initialize with OpenRouter for multi-provider access 🚀
 memory_system = AgenticMemorySystem(
-    model_name='all-MiniLM-L6-v2',
     llm_backend="openrouter",       # Use OpenRouter backend
     llm_model="openai/gpt-4o-mini", # OpenRouter model identifier
     api_key="your-openrouter-key"   # Or set OPENROUTER_API_KEY env variable
@@ -108,7 +106,6 @@ memory_system = AgenticMemorySystem(
 
 # OR initialize with Ollama 🚀
 memory_system = AgenticMemorySystem(
-    model_name='all-MiniLM-L6-v2',
     llm_backend="ollama",
     llm_model="llama2"
 )
@@ -141,8 +138,8 @@ memory_id3 = memory_system.add_note(
     timestamp="202503021500"  # YYYYMMDDHHmm format
 )
 
-# Enhanced Retrieval with Metadata 🔍
-# The system now uses generated metadata for better semantic search
+# BM25 Retrieval with Metadata 🔍
+# Search covers content and generated keywords, context, and tags.
 results = memory_system.search("artificial intelligence data processing", k=3)
 for result in results:
     print(f"ID: {result['id']}")
@@ -169,13 +166,52 @@ memory_system.delete(memory_id3)
 # Memory Evolution 🧬
 # The system automatically evolves memories by:
 # 1. Using LLM to analyze content and generate semantic metadata
-# 2. Finding relationships using enhanced ChromaDB embeddings (content + metadata)
+# 2. Finding relationships using BM25 retrieval over content + metadata
 # 3. Updating tags, context, and connections based on related memories
 # 4. Creating semantic links between memories
-# This happens automatically when adding or updating memories!
+# Evolution is considered when adding a note whose content matches existing notes.
+# update() only changes fields and refreshes the index.
 ```
 
 ### Advanced Features 🌟
+
+#### File-based LLM configuration
+
+LLM credentials and endpoints can be kept in `config/llm_config.json` instead
+of passing them in application code. Copy the example configuration and fill
+in your values:
+
+```bash
+cp config/llm_config.json.example config/llm_config.json
+```
+
+The configuration supports OpenAI and DeepSeek (both use the OpenAI-compatible
+API), including custom `base_url`, `model`, and `api_key` values:
+
+```json
+{
+  "backend": "deepseek",
+  "providers": {
+    "deepseek": {
+      "model": "deepseek-chat",
+      "response_format": "json_object",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "your-key"
+    }
+  }
+}
+```
+
+Then initialize normally; the file is loaded automatically:
+
+```python
+memory_system = AgenticMemorySystem()
+```
+
+For another location, pass `config_path="/path/to/llm_config.json"`.
+For OpenAI-compatible endpoints that support JSON mode but reject `json_schema`,
+set the provider's `response_format` to `json_object`. Otherwise leave it unset
+to keep the default structured-response format.
 
 1. **Intelligent LLM Analysis** 🧠
    - Automatic keyword extraction from content
@@ -183,11 +219,11 @@ memory_system.delete(memory_id3)
    - Smart tag assignment for categorization
    - Seamless integration with OpenAI, Ollama, and OpenRouter backends
 
-2. **Enhanced ChromaDB Vector Storage** 📦
-   - Embedding generation using content + metadata for superior semantic search
-   - Fast similarity search leveraging both content and generated attributes
-   - Automatic metadata serialization and handling
-   - Persistent memory storage with rich semantic information
+2. **In-Memory BM25 Retrieval** 📦
+   - Indexes content, keywords, context, and tags without model downloads
+   - Returns higher scores for more relevant lexical matches
+   - Returns an empty result when no indexed terms match
+   - Search state lives in the current process and is rebuilt with the memory system
 
 3. **Memory Evolution** 🧬
    - Automatically analyzes content relationships using LLM-generated metadata
@@ -199,7 +235,7 @@ memory_system.delete(memory_id3)
    - Auto-generation when not provided (keywords, context, tags)
    - Manual override support for custom metadata
    - Partial metadata completion (LLM fills missing attributes)
-   - Timestamp tracking and retrieval count monitoring
+   - Creation and last-access timestamps default to note creation time; reads and searches do not automatically update the last-access timestamp or retrieval count
 
 5. **Multiple LLM Backends** 🤖
    - **OpenAI** (GPT-4, GPT-4o-mini, GPT-3.5) - Cloud-based, high quality
@@ -266,7 +302,7 @@ Available models: `openai/gpt-4o-mini`, `anthropic/claude-3.5-sonnet`, `google/g
    - Provide manual metadata only when you need precise control
 
 2. **Memory Retrieval** 🔍:
-   - Leverage semantic search with natural language queries
+   - Include distinctive keywords in natural language queries; BM25 does not infer synonyms
    - Use specific domain terminology that matches generated keywords
    - Adjust 'k' parameter based on needed results (typically 3-10)
    - Take advantage of enhanced retrieval using both content and metadata
@@ -286,7 +322,7 @@ Available models: `openai/gpt-4o-mini`, `anthropic/claude-3.5-sonnet`, `google/g
 
 5. **Error Handling** ⚠️:
    - Always check return values and handle None responses
-   - Handle potential KeyError for non-existent memories
+   - For an unknown memory ID, `read()` returns `None`, while `update()` and `delete()` return `False`
    - Use try-except blocks for LLM operations (network/API failures)
    - Implement fallback behavior when LLM analysis fails
 

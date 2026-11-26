@@ -5,6 +5,20 @@ from abc import ABC, abstractmethod
 from litellm import completion
 import requests
 
+
+def load_llm_config(config_path: Optional[str] = None) -> dict:
+    """Load config/llm_config.json, if present."""
+    if config_path is None:
+        config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)),
+                                   "config", "llm_config.json")
+    if not os.path.exists(config_path):
+        return {}
+    with open(config_path, "r", encoding="utf-8") as file:
+        config = json.load(file)
+    if not isinstance(config, dict):
+        raise ValueError("LLM config must contain a JSON object")
+    return config
+
 class BaseLLMController(ABC):
     @abstractmethod
     def get_completion(self, prompt: str) -> str:
@@ -43,7 +57,12 @@ class BaseLLMController(ABC):
         return result
 
 class OpenAIController(BaseLLMController):
-    def __init__(self, model: str = "gpt-4", api_key: Optional[str] = None):
+    """Controller for OpenAI and OpenAI-compatible APIs."""
+    def __init__(self, model: str = "gpt-4", api_key: Optional[str] = None,
+                 base_url: Optional[str] = None, response_format_type: Optional[str] = None):
+        if response_format_type not in (None, "json_schema", "json_object"):
+            raise ValueError("Provider response_format must be 'json_schema' or 'json_object'.")
+        self.response_format_type = response_format_type
         try:
             from openai import OpenAI
             self.model = model
@@ -51,11 +70,16 @@ class OpenAIController(BaseLLMController):
                 api_key = os.getenv('OPENAI_API_KEY')
             if api_key is None:
                 raise ValueError("OpenAI API key not found. Set OPENAI_API_KEY environment variable.")
-            self.client = OpenAI(api_key=api_key)
+            client_kwargs = {"api_key": api_key}
+            if base_url:
+                client_kwargs["base_url"] = base_url
+            self.client = OpenAI(**client_kwargs)
         except ImportError:
             raise ImportError("OpenAI package not found. Install it with: pip install openai")
 
     def get_completion(self, prompt: str, response_format: dict, temperature: float = 1.0, max_tokens: int = None) -> str:
+        if self.response_format_type == "json_object" and response_format:
+            response_format = {"type": "json_object"}
         # Build kwargs dynamically based on model type
         kwargs = {
             "model": self.model,
@@ -221,9 +245,24 @@ class LLMController:
                  model: str = "gpt-4",
                  api_key: Optional[str] = None,
                  sglang_host: str = "http://localhost",
-                 sglang_port: int = 30000):
+                 sglang_port: int = 30000,
+                 config_path: Optional[str] = None):
+        config = load_llm_config(config_path)
+        if config.get("backend") and backend == "openai":
+            backend = config["backend"]
+        provider = config.get("providers", {}).get(backend, {})
+        model = provider.get("model", model)
+        api_key = provider.get("api_key", api_key)
+        base_url = provider.get("base_url")
+        response_format_type = provider.get("response_format")
         if backend == "openai":
-            self.llm = OpenAIController(model, api_key)
+            self.llm = OpenAIController(model, api_key, base_url, response_format_type)
+        elif backend == "deepseek":
+            self.llm = OpenAIController(
+                model if model != "gpt-4" else "deepseek-chat",
+                api_key or os.getenv("DEEPSEEK_API_KEY"),
+                base_url or "https://api.deepseek.com/v1",
+                response_format_type)
         elif backend == "ollama":
             self.llm = OllamaController(model)
         elif backend == "sglang":
@@ -231,7 +270,7 @@ class LLMController:
         elif backend == "openrouter":
             self.llm = OpenRouterController(model, api_key)
         else:
-            raise ValueError("Backend must be one of: 'openai', 'ollama', 'sglang', 'openrouter'")
+            raise ValueError("Backend must be one of: 'openai', 'deepseek', 'ollama', 'sglang', 'openrouter'")
 
     def get_completion(self, prompt: str, response_format: dict = None, temperature: float = 1.0) -> str:
         return self.llm.get_completion(prompt, response_format, temperature)

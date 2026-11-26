@@ -1,0 +1,16 @@
+{
+  "backend": "openai",
+  "providers": {
+    "openai": {
+      "model": "gpt-4o-mini",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "your-openai-api-key"
+    },
+    "deepseek": {
+      "model": "deepseek-chat",
+      "response_format": "json_object",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "your-deepseek-api-key"
+    }
+  }
+}

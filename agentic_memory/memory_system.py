@@ -1,23 +1,11 @@
-import keyword
 from typing import List, Dict, Optional, Any, Tuple
 import uuid
+import warnings
 from datetime import datetime
 from .llm_controller import LLMController
-from .retrievers import ChromaRetriever
+from .retrievers import BM25Retriever
 import json
 import logging
-from rank_bm25 import BM25Okapi
-from sentence_transformers import SentenceTransformer
-import numpy as np
-from sklearn.metrics.pairwise import cosine_similarity
-import os
-from abc import ABC, abstractmethod
-from transformers import AutoModel, AutoTokenizer
-from nltk.tokenize import word_tokenize
-import pickle
-from pathlib import Path
-from litellm import completion
-import time
 
 logger = logging.getLogger(__name__)
 
@@ -87,21 +75,22 @@ class AgenticMemorySystem:
     - Memory creation, retrieval, update, and deletion
     - Content analysis and metadata extraction
     - Memory evolution and relationship management
-    - Hybrid search capabilities
+    - BM25 keyword retrieval with optional linked-memory expansion
     """
     
     def __init__(self,
-                 model_name: str = 'all-MiniLM-L6-v2',
+                 model_name: Optional[str] = None,
                  llm_backend: str = "openai",
                  llm_model: str = "gpt-4o-mini",
                  evo_threshold: int = 100,
                  api_key: Optional[str] = None,
                  sglang_host: str = "http://localhost",
-                 sglang_port: int = 30000):
+                 sglang_port: int = 30000,
+                 config_path: Optional[str] = None):
         """Initialize the memory system.
 
         Args:
-            model_name: Name of the sentence transformer model
+            model_name: Deprecated and ignored; BM25 does not use an embedding model
             llm_backend: LLM backend to use (openai/ollama/sglang)
             llm_model: Name of the LLM model
             evo_threshold: Number of memories before triggering evolution
@@ -110,20 +99,15 @@ class AgenticMemorySystem:
             sglang_port: Port for SGLang server (default: 30000)
         """
         self.memories = {}
-        self.model_name = model_name
-        # Initialize ChromaDB retriever with empty collection
-        try:
-            # First try to reset the collection if it exists
-            temp_retriever = ChromaRetriever(collection_name="memories",model_name=self.model_name)
-            temp_retriever.client.reset()
-        except Exception as e:
-            logger.warning(f"Could not reset ChromaDB collection: {e}")
-
-        # Create a fresh retriever instance
-        self.retriever = ChromaRetriever(collection_name="memories",model_name=self.model_name)
+        if model_name is not None:
+            warnings.warn("model_name is ignored because memory retrieval now uses BM25.",
+                          DeprecationWarning, stacklevel=2)
+        self.retriever = BM25Retriever()
 
         # Initialize LLM controller
-        self.llm_controller = LLMController(llm_backend, llm_model, api_key, sglang_host, sglang_port)
+        self.llm_controller = LLMController(
+            llm_backend, llm_model, api_key, sglang_host, sglang_port,
+            config_path=config_path)
         self.evo_cnt = 0
         self.evo_threshold = evo_threshold
 
@@ -149,14 +133,14 @@ class AgenticMemorySystem:
                                 Tags should be determined by the content of these characteristic of these memories, which can be used to retrieve them later and categorize them.
                                 Note that the length of new_tags_neighborhood must equal the number of input neighbors, and the length of new_context_neighborhood must equal the number of input neighbors.
                                 The number of neighbors is {neighbor_number}.
-                                Return your decision in JSON format with the following structure:
+                                Return only a JSON object with the following fields. Use a JSON boolean (true or false) for should_evolve:
                                 {{
-                                    "should_evolve": True or False,
+                                    "should_evolve": true,
                                     "actions": ["strengthen", "update_neighbor"],
                                     "suggested_connections": ["memory_id_1", "memory_id_2", ...],
-                                    "tags_to_update": ["tag_1",..."tag_n"],
-                                    "new_context_neighborhood": ["new context",...,"new context"],
-                                    "new_tags_neighborhood": [["tag_1",...,"tag_n"],...["tag_1",...,"tag_n"]],
+                                    "tags_to_update": ["tag_1"],
+                                    "new_context_neighborhood": ["new context"],
+                                    "new_tags_neighborhood": [["tag_1"]]
                                 }}
                                 '''
         
@@ -263,25 +247,9 @@ class AgenticMemorySystem:
             # except Exception as e:
             #     print(f"Warning: LLM analysis failed, using default values: {e}")
         
-        # Update retriever with all documents
         evo_label, note = self.process_memory(note)
         self.memories[note.id] = note
-        
-        # Add to ChromaDB with complete metadata
-        metadata = {
-            "id": note.id,
-            "content": note.content,
-            "keywords": note.keywords,
-            "links": note.links,
-            "retrieval_count": note.retrieval_count,
-            "timestamp": note.timestamp,
-            "last_accessed": note.last_accessed,
-            "context": note.context,
-            "evolution_history": note.evolution_history,
-            "category": note.category,
-            "tags": note.tags
-        }
-        self.retriever.add_document(note.content, metadata, note.id)
+        self._index_note(note)
         
         if evo_label == True:
             self.evo_cnt += 1
@@ -289,30 +257,21 @@ class AgenticMemorySystem:
                 self.consolidate_memories()
         return note.id
     
+    def _index_note(self, note: MemoryNote):
+        self.retriever.add_document(note.content, {
+            "keywords": note.keywords,
+            "context": note.context,
+            "tags": note.tags,
+        }, note.id)
+
     def consolidate_memories(self):
-        """Consolidate memories: update retriever with new documents"""
-        # Reset ChromaDB collection
-        self.retriever = ChromaRetriever(collection_name="memories",model_name=self.model_name)
-        
-        # Re-add all memory documents with their complete metadata
+        """Rebuild the BM25 index from the current memory notes."""
+        self.retriever = BM25Retriever()
         for memory in self.memories.values():
-            metadata = {
-                "id": memory.id,
-                "content": memory.content,
-                "keywords": memory.keywords,
-                "links": memory.links,
-                "retrieval_count": memory.retrieval_count,
-                "timestamp": memory.timestamp,
-                "last_accessed": memory.last_accessed,
-                "context": memory.context,
-                "evolution_history": memory.evolution_history,
-                "category": memory.category,
-                "tags": memory.tags
-            }
-            self.retriever.add_document(memory.content, metadata, memory.id)
+            self._index_note(memory)
     
     def find_related_memories(self, query: str, k: int = 5) -> Tuple[str, List[str]]:
-        """Find related memories using ChromaDB retrieval
+        """Find related memories using BM25 retrieval.
 
         Returns:
             Tuple[str, List[str]]: (formatted_memory_string, list_of_memory_ids)
@@ -321,57 +280,32 @@ class AgenticMemorySystem:
             return "", []
 
         try:
-            # Get results from ChromaDB
-            results = self.retriever.search(query, k)
-
-            # Convert to list of memories
             memory_str = ""
             memory_ids = []
-
-            if 'ids' in results and results['ids'] and len(results['ids']) > 0 and len(results['ids'][0]) > 0:
-                for i, doc_id in enumerate(results['ids'][0]):
-                    # Get metadata from ChromaDB results
-                    if i < len(results['metadatas'][0]):
-                        metadata = results['metadatas'][0][i]
-                        # Format memory string with actual memory ID
-                        memory_str += f"memory_id:{doc_id}\ttalk start time:{metadata.get('timestamp', '')}\tmemory content: {metadata.get('content', '')}\tmemory context: {metadata.get('context', '')}\tmemory keywords: {str(metadata.get('keywords', []))}\tmemory tags: {str(metadata.get('tags', []))}\n"
-                        memory_ids.append(doc_id)
-
+            for memory, _ in self._search_notes(query, k):
+                memory_str += f"memory_id:{memory.id}\t{self._format_memory(memory)}"
+                memory_ids.append(memory.id)
             return memory_str, memory_ids
         except Exception as e:
             logger.error(f"Error in find_related_memories: {str(e)}")
             return "", []
 
     def find_related_memories_raw(self, query: str, k: int = 5) -> str:
-        """Find related memories using ChromaDB retrieval in raw format"""
-        if not self.memories:
-            return ""
-            
-        # Get results from ChromaDB
-        results = self.retriever.search(query, k)
-        
-        # Convert to list of memories
+        """Format BM25 matches and their linked memories as text."""
         memory_str = ""
-        
-        if 'ids' in results and results['ids'] and len(results['ids']) > 0:
-            for i, doc_id in enumerate(results['ids'][0][:k]):
-                if i < len(results['metadatas'][0]):
-                    # Get metadata from ChromaDB results
-                    metadata = results['metadatas'][0][i]
-                    
-                    # Add main memory info
-                    memory_str += f"talk start time:{metadata.get('timestamp', '')}\tmemory content: {metadata.get('content', '')}\tmemory context: {metadata.get('context', '')}\tmemory keywords: {str(metadata.get('keywords', []))}\tmemory tags: {str(metadata.get('tags', []))}\n"
-                    
-                    # Add linked memories if available
-                    links = metadata.get('links', [])
-                    j = 0
-                    for link_id in links:
-                        if link_id in self.memories and j < k:
-                            neighbor = self.memories[link_id]
-                            memory_str += f"talk start time:{neighbor.timestamp}\tmemory content: {neighbor.content}\tmemory context: {neighbor.context}\tmemory keywords: {str(neighbor.keywords)}\tmemory tags: {str(neighbor.tags)}\n"
-                            j += 1
-                            
+        for memory, _ in self._search_notes(query, k):
+            memory_str += self._format_memory(memory)
+            neighbors = [self.memories[link_id] for link_id in (memory.links or [])
+                         if link_id in self.memories]
+            for neighbor in neighbors[:k]:
+                memory_str += self._format_memory(neighbor)
         return memory_str
+
+    @staticmethod
+    def _format_memory(memory: MemoryNote) -> str:
+        return (f"talk start time:{memory.timestamp}\tmemory content: {memory.content}"
+                f"\tmemory context: {memory.context}\tmemory keywords: {memory.keywords}"
+                f"\tmemory tags: {memory.tags}\n")
 
     def read(self, memory_id: str) -> Optional[MemoryNote]:
         """Retrieve a memory note by its ID.
@@ -389,7 +323,7 @@ class AgenticMemorySystem:
         
         Args:
             memory_id: ID of memory to update
-            **kwargs: Fields to update
+            **kwargs: Fields to update (the memory ID is immutable)
             
         Returns:
             bool: True if update successful
@@ -401,27 +335,9 @@ class AgenticMemorySystem:
         
         # Update fields
         for key, value in kwargs.items():
-            if hasattr(note, key):
+            if key != "id" and hasattr(note, key):
                 setattr(note, key, value)
-                
-        # Update in ChromaDB
-        metadata = {
-            "id": note.id,
-            "content": note.content,
-            "keywords": note.keywords,
-            "links": note.links,
-            "retrieval_count": note.retrieval_count,
-            "timestamp": note.timestamp,
-            "last_accessed": note.last_accessed,
-            "context": note.context,
-            "evolution_history": note.evolution_history,
-            "category": note.category,
-            "tags": note.tags
-        }
-        
-        # Delete and re-add to update
-        self.retriever.delete_document(memory_id)
-        self.retriever.add_document(document=note.content, metadata=metadata, doc_id=memory_id)
+        self._index_note(note)
         
         return True
     
@@ -435,7 +351,6 @@ class AgenticMemorySystem:
             bool: True if memory was deleted, False if not found
         """
         if memory_id in self.memories:
-            # Delete from ChromaDB
             self.retriever.delete_document(memory_id)
             # Delete from local storage
             del self.memories[memory_id]
@@ -443,181 +358,49 @@ class AgenticMemorySystem:
         return False
     
     def _search_raw(self, query: str, k: int = 5) -> List[Dict[str, Any]]:
-        """Internal search method that returns raw results from ChromaDB.
-        
-        This is used internally by the memory evolution system to find
-        related memories for potential evolution.
-        
-        Args:
-            query (str): The search query text
-            k (int): Maximum number of results to return
-            
-        Returns:
-            List[Dict[str, Any]]: Raw search results from ChromaDB
-        """
-        results = self.retriever.search(query, k)
-        return [{'id': doc_id, 'score': score} 
-                for doc_id, score in zip(results['ids'][0], results['distances'][0])]
-                
+        """Return IDs and BM25 relevance scores (higher is better)."""
+        return self.retriever.search(query, k)
+
+    def _search_notes(self, query: str, k: int) -> List[Tuple[MemoryNote, float]]:
+        return [(self.memories[hit['id']], hit['score']) for hit in self._search_raw(query, k)
+                if hit['id'] in self.memories]
+
+    @staticmethod
+    def _result_fields(memory: MemoryNote) -> Dict[str, Any]:
+        return {
+            'id': memory.id,
+            'content': memory.content,
+            'context': memory.context,
+            'keywords': list(memory.keywords or []),
+            'tags': list(memory.tags or []),
+        }
+
     def search(self, query: str, k: int = 5) -> List[Dict[str, Any]]:
-        """Search for memories using a hybrid retrieval approach."""
-        # Get results from ChromaDB (only do this once)
-        search_results = self.retriever.search(query, k)
-        memories = []
+        """Return up to k BM25 matches, ordered by descending relevance."""
+        return [dict(self._result_fields(memory), score=score)
+                for memory, score in self._search_notes(query, k)]
 
-        # Process ChromaDB results
-        for i, doc_id in enumerate(search_results['ids'][0]):
-            memory = self.memories.get(doc_id)
-            if memory:
-                memories.append({
-                    'id': doc_id,
-                    'content': memory.content,
-                    'context': memory.context,
-                    'keywords': memory.keywords,
-                    'tags': memory.tags,
-                    'score': search_results['distances'][0][i]
-                })
-
-        return memories[:k]
-    
     def _search(self, query: str, k: int = 5) -> List[Dict[str, Any]]:
-        """Search for memories using a hybrid retrieval approach.
-
-        This method combines results from both:
-        1. ChromaDB vector store (semantic similarity)
-        2. Embedding-based retrieval (dense vectors)
-
-        The results are deduplicated and ranked by relevance.
-
-        Args:
-            query (str): The search query text
-            k (int): Maximum number of results to return
-
-        Returns:
-            List[Dict[str, Any]]: List of search results, each containing:
-                - id: Memory ID
-                - content: Memory content
-                - context: Memory context
-                - keywords: Memory keywords
-                - tags: Memory tags
-                - score: Similarity score
-        """
-        # Get results from ChromaDB
-        chroma_results = self.retriever.search(query, k)
-        memories = []
-
-        # Process ChromaDB results
-        for i, doc_id in enumerate(chroma_results['ids'][0]):
-            memory = self.memories.get(doc_id)
-            if memory:
-                memories.append({
-                    'id': doc_id,
-                    'content': memory.content,
-                    'context': memory.context,
-                    'keywords': memory.keywords,
-                    'tags': memory.tags,
-                    'score': chroma_results['distances'][0][i]
-                })
-
-        # Get results from embedding retriever
-        embedding_results = self.retriever.search(query, k)
-
-        # Combine results with deduplication
-        seen_ids = set(m['id'] for m in memories)
-        for result in embedding_results:
-            memory_id = result.get('id')
-            if memory_id and memory_id not in seen_ids:
-                memory = self.memories.get(memory_id)
-                if memory:
-                    memories.append({
-                        'id': memory_id,
-                        'content': memory.content,
-                        'context': memory.context,
-                        'keywords': memory.keywords,
-                        'tags': memory.tags,
-                        'score': result.get('score', 0.0)
-                    })
-                    seen_ids.add(memory_id)
-
-        return memories[:k]
+        return self.search(query, k)
 
     def search_agentic(self, query: str, k: int = 5) -> List[Dict[str, Any]]:
-        """Search for memories using ChromaDB retrieval."""
-        if not self.memories:
-            return []
-            
+        """Return BM25 matches, filling unused slots with linked memories."""
         try:
-            # Get results from ChromaDB
-            results = self.retriever.search(query, k)
-            
-            # Process results
-            memories = []
-            seen_ids = set()
-            
-            # Check if we have valid results
-            if ('ids' not in results or not results['ids'] or 
-                len(results['ids']) == 0 or len(results['ids'][0]) == 0):
-                return []
-                
-            # Process ChromaDB results
-            for i, doc_id in enumerate(results['ids'][0][:k]):
-                if doc_id in seen_ids:
-                    continue
-                    
-                if i < len(results['metadatas'][0]):
-                    metadata = results['metadatas'][0][i]
-                    
-                    # Create result dictionary with all metadata fields
-                    memory_dict = {
-                        'id': doc_id,
-                        'content': metadata.get('content', ''),
-                        'context': metadata.get('context', ''),
-                        'keywords': metadata.get('keywords', []),
-                        'tags': metadata.get('tags', []),
-                        'timestamp': metadata.get('timestamp', ''),
-                        'category': metadata.get('category', 'Uncategorized'),
-                        'is_neighbor': False
-                    }
-                    
-                    # Add score if available
-                    if 'distances' in results and len(results['distances']) > 0 and i < len(results['distances'][0]):
-                        memory_dict['score'] = results['distances'][0][i]
-                        
-                    memories.append(memory_dict)
-                    seen_ids.add(doc_id)
-            
-            # Add linked memories (neighbors)
-            neighbor_count = 0
-            for memory in list(memories):  # Use a copy to avoid modification during iteration
-                if neighbor_count >= k:
-                    break
-                    
-                # Get links from metadata
-                links = memory.get('links', [])
-                if not links and 'id' in memory:
-                    # Try to get links from memory object
-                    mem_obj = self.memories.get(memory['id'])
-                    if mem_obj:
-                        links = mem_obj.links
-                        
-                for link_id in links:
-                    if link_id not in seen_ids and neighbor_count < k:
-                        neighbor = self.memories.get(link_id)
-                        if neighbor:
-                            memories.append({
-                                'id': link_id,
-                                'content': neighbor.content,
-                                'context': neighbor.context,
-                                'keywords': neighbor.keywords,
-                                'tags': neighbor.tags,
-                                'timestamp': neighbor.timestamp,
-                                'category': neighbor.category,
-                                'is_neighbor': True
-                            })
-                            seen_ids.add(link_id)
-                            neighbor_count += 1
-            
-            return memories[:k]
+            hits = self._search_notes(query, k)
+            memories = [dict(self._result_fields(memory), timestamp=memory.timestamp,
+                             category=memory.category, is_neighbor=False, score=score)
+                        for memory, score in hits]
+            seen_ids = {memory.id for memory, _ in hits}
+            for memory, _ in hits:
+                for link_id in memory.links or []:
+                    if len(memories) >= k:
+                        return memories
+                    neighbor = self.memories.get(link_id)
+                    if neighbor is not None and link_id not in seen_ids:
+                        memories.append(dict(self._result_fields(neighbor), timestamp=neighbor.timestamp,
+                                             category=neighbor.category, is_neighbor=True))
+                        seen_ids.add(link_id)
+            return memories
         except Exception as e:
             logger.error(f"Error in search_agentic: {str(e)}")
             return []
@@ -739,8 +522,7 @@ class AgenticMemorySystem:
                                 if i < len(new_context_neighborhood):
                                     neighbor_memory.context = new_context_neighborhood[i]
 
-                                # Save the updated memory back
-                                self.memories[memory_id] = neighbor_memory
+                                self._index_note(neighbor_memory)
 
                 return should_evolve, note
                 

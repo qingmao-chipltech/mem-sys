@@ -160,6 +160,20 @@ class TestSGLangController(unittest.TestCase):
 class TestLLMControllerBackends(unittest.TestCase):
     """Test LLMController with different backends"""
 
+    @patch("openai.OpenAI")
+    @patch("agentic_memory.llm_controller.load_llm_config")
+    def test_deepseek_response_format_from_config(self, load_config, openai):
+        provider = {"model": "deepseek-flash", "api_key": "test-key"}
+        load_config.return_value = {"backend": "deepseek", "providers": {"deepseek": provider}}
+        request = {"type": "json_schema", "json_schema": {"name": "test"}}
+        create = openai.return_value.chat.completions.create
+        for mode in (None, "json_schema", "json_object"):
+            with self.subTest(mode=mode):
+                provider["response_format"] = mode
+                LLMController().llm.get_completion("Return JSON", request)
+                expected = {"type": "json_object"} if mode == "json_object" else request
+                self.assertEqual(create.call_args.kwargs["response_format"], expected)
+
     def test_openai_backend_initialization(self):
         """Test initialization with OpenAI backend"""
         with patch.object(OpenAIController, '__init__', return_value=None):
@@ -172,12 +186,13 @@ class TestLLMControllerBackends(unittest.TestCase):
 
     def test_ollama_backend_initialization(self):
         """Test initialization with Ollama backend"""
-        with patch('agentic_memory.llm_controller.completion'):
+        with patch.dict('sys.modules', {'ollama': Mock()}):
             controller = LLMController(
                 backend="ollama",
                 model="llama2"
             )
             self.assertIsInstance(controller.llm, OllamaController)
+            self.assertEqual(controller.llm.model, "llama2")
 
     def test_sglang_backend_initialization(self):
         """Test initialization with SGLang backend"""
@@ -227,7 +242,6 @@ class TestAgenticMemorySystemWithSGLang(unittest.TestCase):
 
         # Create memory system with SGLang
         memory_system = AgenticMemorySystem(
-            model_name='all-MiniLM-L6-v2',
             llm_backend="sglang",
             llm_model="meta-llama/Llama-3.1-8B-Instruct",
             sglang_host="http://localhost",

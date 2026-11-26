@@ -1,125 +1,71 @@
-from typing import List, Dict, Any, Optional, Union
-from sentence_transformers import SentenceTransformer
-from rank_bm25 import BM25Okapi
-import nltk
-import numpy as np
-from sklearn.metrics.pairwise import cosine_similarity
-import chromadb
-from chromadb.config import Settings
-import pickle
-from nltk.tokenize import word_tokenize
-import os
-import json
-from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
+import re
+import unicodedata
+from typing import Any, Dict, List, Optional
 
-def simple_tokenize(text):
-    return word_tokenize(text)
+from rank_bm25 import BM25Plus
 
-class ChromaRetriever:
-    """Vector database retrieval using ChromaDB"""
-    def __init__(self, collection_name: str = "memories",model_name: str = "all-MiniLM-L6-v2"):
-        """Initialize ChromaDB retriever.
-        
-        Args:
-            collection_name: Name of the ChromaDB collection
-        """
-        self.client = chromadb.Client(Settings(allow_reset=True))
-        self.embedding_function = SentenceTransformerEmbeddingFunction(model_name=model_name)
-        self.collection = self.client.get_or_create_collection(name=collection_name,embedding_function=self.embedding_function)
-        
-    def add_document(self, document: str, metadata: Dict, doc_id: str):
-        """Add a document to ChromaDB with enhanced embedding using metadata.
-        
-        Args:
-            document: Text content to add
-            metadata: Dictionary of metadata including keywords, tags, context
-            doc_id: Unique identifier for the document
-        """
-        # Build enhanced document content including semantic metadata
-        enhanced_document = document
-        
-        # Add context information
-        if 'context' in metadata and metadata['context'] != "General":
-            enhanced_document += f" context: {metadata['context']}"
-        
-        # Add keywords information    
-        if 'keywords' in metadata and metadata['keywords']:
-            keywords = metadata['keywords'] if isinstance(metadata['keywords'], list) else json.loads(metadata['keywords'])
-            if keywords:
-                enhanced_document += f" keywords: {', '.join(keywords)}"
-        
-        # Add tags information
-        if 'tags' in metadata and metadata['tags']:
-            tags = metadata['tags'] if isinstance(metadata['tags'], list) else json.loads(metadata['tags'])
-            if tags:
-                enhanced_document += f" tags: {', '.join(tags)}"
-        
-        # Convert MemoryNote object to serializable format
-        processed_metadata = {}
-        for key, value in metadata.items():
-            if isinstance(value, list):
-                processed_metadata[key] = json.dumps(value)
-            elif isinstance(value, dict):
-                processed_metadata[key] = json.dumps(value)
-            else:
-                processed_metadata[key] = str(value)
-        
-        # Store enhanced document content for better embedding
-        processed_metadata['enhanced_content'] = enhanced_document
-                
-        # Use enhanced document content for embedding generation
-        self.collection.add(
-            documents=[enhanced_document],
-            metadatas=[processed_metadata],
-            ids=[doc_id]
-        )
-        
+
+_HAN = "\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U000323af"
+_TOKEN_RUNS = re.compile(rf"(?P<han>[{_HAN}]+)|(?:(?![{_HAN}])[^\W_])+")
+
+
+def _tokenize(text: str, *, query: bool = False) -> List[str]:
+    """Normalize words and use character bigrams for multi-character Han queries."""
+    tokens = []
+    for match in _TOKEN_RUNS.finditer(unicodedata.normalize("NFKC", text).casefold()):
+        run = match.group()
+        if match.group("han"):
+            if not query or len(run) == 1:
+                tokens.extend(run)
+            tokens.extend(run[i:i + 2] for i in range(len(run) - 1))
+        else:
+            tokens.append(run)
+    return tokens
+
+
+class BM25Retriever:
+    """In-memory lexical index keyed by memory ID, with no embedding model."""
+
+    def __init__(self):
+        self._documents: Dict[str, List[str]] = {}
+        self._ids: List[str] = []
+        self._index: Optional[BM25Plus] = None
+
+    def add_document(self, document: str, metadata: Dict[str, Any], doc_id: str):
+        """Add or replace a document's searchable fields."""
+        fields = [document]
+        context = metadata.get("context")
+        if context and context != "General":
+            fields.append(context)
+        fields.extend(metadata.get("keywords") or [])
+        fields.extend(metadata.get("tags") or [])
+        tokens = [token for field in fields for token in _tokenize(field)]
+        if tokens:
+            self._documents[doc_id] = tokens
+        else:
+            self._documents.pop(doc_id, None)
+        self._index = None
+
     def delete_document(self, doc_id: str):
-        """Delete a document from ChromaDB.
-        
-        Args:
-            doc_id: ID of document to delete
-        """
-        self.collection.delete(ids=[doc_id])
-        
-    def search(self, query: str, k: int = 5):
-        """Search for similar documents.
-        
-        Args:
-            query: Query text
-            k: Number of results to return
-            
-        Returns:
-            Dict with documents, metadatas, ids, and distances
-        """
-        results = self.collection.query(
-            query_texts=[query],
-            n_results=k
-        )
-        
-        # Convert string metadata back to original types
-        if 'metadatas' in results and results['metadatas'] and len(results['metadatas']) > 0:
-            # First level is a list with one item per query
-            for i in range(len(results['metadatas'])):
-                # Second level is a list of metadata dicts for each result
-                if isinstance(results['metadatas'][i], list):
-                    for j in range(len(results['metadatas'][i])):
-                        # Process each metadata dict
-                        if isinstance(results['metadatas'][i][j], dict):
-                            metadata = results['metadatas'][i][j]
-                            for key, value in metadata.items():
-                                try:
-                                    # Try to parse JSON for lists and dicts
-                                    if isinstance(value, str) and (value.startswith('[') or value.startswith('{')):
-                                        metadata[key] = json.loads(value)
-                                    # Convert numeric strings back to numbers
-                                    elif isinstance(value, str) and value.replace('.', '', 1).isdigit():
-                                        if '.' in value:
-                                            metadata[key] = float(value)
-                                        else:
-                                            metadata[key] = int(value)
-                                except (json.JSONDecodeError, ValueError):
-                                    # If parsing fails, keep the original string
-                                    pass
-                        
-        return results
+        if doc_id in self._documents:
+            del self._documents[doc_id]
+            self._index = None
+
+    def search(self, query: str, k: int = 5) -> List[Dict[str, Any]]:
+        """Return up to k lexical matches, with higher scores ranked first."""
+        if k <= 0 or not self._documents:
+            return []
+        terms = list(dict.fromkeys(_tokenize(query, query=True)))
+        if not terms:
+            return []
+
+        if self._index is None:
+            self._ids = list(self._documents)
+            # Positive IDF even when every note shares a term. With delta=0,
+            # non-matching documents get zero instead of a constant baseline.
+            self._index = BM25Plus(list(self._documents.values()), delta=0)
+
+        scores = self._index.get_scores(terms)
+        matches = [(doc_id, float(score)) for doc_id, score in zip(self._ids, scores) if score > 0]
+        matches.sort(key=lambda match: match[1], reverse=True)
+        return [{"id": doc_id, "score": score} for doc_id, score in matches[:k]]
