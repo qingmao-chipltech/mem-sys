@@ -309,10 +309,20 @@ def _write_output(target, output, all_items, decisions, final_id, groups, docume
                 root_for[key] = group[0]
         root_to_id = {group[0]: output_i["id"] for group, output_i in zip(groups.values(), output)}
         for item in output:
-            db.execute("INSERT INTO memories VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            # Keep the column list explicit: merged databases have the three
+            # provenance columns in addition to the original memory schema.
+            # Relying on an unnamed VALUES list made it easy for the number of
+            # placeholders to drift from the table definition.
+            db.execute("""
+                INSERT INTO memories
+                (id, content, keywords, links, retrieval_count, timestamp,
+                 last_accessed, context, evolution_history, category, tags,
+                 source_library, source_memory_id, merge_batch_id)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
                        (item["id"], item["content"], json.dumps(item.get("keywords") or []), "[]",
-                        item.get("retrieval_count", 0), item.get("timestamp"), item.get("last_accessed"),
-                        item.get("context"), json.dumps(item.get("evolution_history") or []),
+                         item.get("retrieval_count", 0), item.get("timestamp"), item.get("last_accessed"),
+                         item.get("context"), json.dumps(item.get("evolution_history") or []),
                         item.get("category", ""), json.dumps(item.get("tags") or []),
                         item.get("source_library"), item.get("source_memory_id"), item.get("merge_batch_id")))
         # Rebuild source-library links after duplicate redirects have been resolved.
