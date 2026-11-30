@@ -11,6 +11,7 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.history import InMemoryHistory
 
 from .memory_system import AgenticMemorySystem
+from .merge import merge_memory_libraries
 
 
 class CommandParser(argparse.ArgumentParser):
@@ -159,9 +160,26 @@ def _shell(memory):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="启动 Agentic Memory 交互式命令行。")
+    parser.add_argument("--merge", nargs=2, metavar=("SOURCE_A", "SOURCE_B"),
+                        help="融合两个 SQLite 记忆库，而不是启动交互会话")
+    parser.add_argument("--output", help="融合目标数据库路径")
+    parser.add_argument("--dry-run", action="store_true", help="只生成可编辑融合决策")
+    parser.add_argument("--decisions", help="dry-run 决策文件路径")
     parser.add_argument("--db-path", help="SQLite 文件（默认读取 AGENTIC_MEMORY_DB_PATH，否则使用 memory.db）")
     parser.add_argument("--config", type=Path, help="LLM JSON 配置文件（启动时必须验证 LLM 可用）")
     args = parser.parse_args(argv)
+    if args.merge:
+        if not args.output:
+            parser.error("--merge 必须同时指定 --output")
+        try:
+            result = merge_memory_libraries(args.merge[0], args.merge[1], args.output,
+                                             dry_run=args.dry_run,
+                                             decisions_path=args.decisions)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        except (ValueError, FileExistsError, OSError, sqlite3.Error, RuntimeError) as exc:
+            print(f"融合失败：{exc}", file=sys.stderr)
+            return 1
     if args.config is not None and not args.config.is_file():
         parser.error(f"找不到 LLM 配置文件：{args.config}")
     try:

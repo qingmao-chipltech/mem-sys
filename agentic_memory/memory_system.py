@@ -138,6 +138,35 @@ class AgenticMemorySystem:
                         tags TEXT NOT NULL
                     )
                 """)
+                self._db.execute("""
+                    CREATE TABLE IF NOT EXISTS memory_links (
+                        source_id TEXT NOT NULL,
+                        target_id TEXT NOT NULL,
+                        relation TEXT NOT NULL CHECK (relation IN ('related', 'conflict')),
+                        confidence REAL NOT NULL,
+                        reason TEXT,
+                        created_by TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        model TEXT,
+                        PRIMARY KEY (source_id, target_id, relation)
+                    )
+                """)
+                self._db.execute("""
+                    CREATE TABLE IF NOT EXISTS memory_revisions (
+                        id TEXT PRIMARY KEY, memory_id TEXT NOT NULL,
+                        revision_type TEXT NOT NULL, previous_content TEXT NOT NULL,
+                        new_content TEXT NOT NULL, previous_context TEXT,
+                        new_context TEXT, reason TEXT, model TEXT, created_at TEXT NOT NULL
+                    )
+                """)
+                for column, definition in (("source_library", "TEXT"),
+                                           ("source_memory_id", "TEXT"),
+                                           ("merge_batch_id", "TEXT")):
+                    try:
+                        self._db.execute(f"ALTER TABLE memories ADD COLUMN {column} {definition}")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column" not in str(exc).lower():
+                            raise
             self.consolidate_memories()
         except BaseException:
             self.close()
@@ -182,6 +211,13 @@ class AgenticMemorySystem:
         fields = dict(row)
         for key in ("keywords", "links", "evolution_history", "tags"):
             fields[key] = json.loads(fields[key])
+        fields["links"] = [
+            link if isinstance(link, dict) else {
+                "target_id": link, "relation": "related", "confidence": 1.0,
+                "created_by": "legacy", "reason": None,
+            }
+            for link in fields["links"]
+        ]
         # Defaults apply when creating a note, not when restoring stored fields.
         note = MemoryNote.__new__(MemoryNote)
         vars(note).update(fields)
@@ -196,6 +232,14 @@ class AgenticMemorySystem:
             if values is not None and (not isinstance(values, (list, tuple)) or
                                        not all(isinstance(value, str) for value in values)):
                 raise TypeError("keywords and tags must be sequences of strings or None")
+        links = []
+        for link in note.links or []:
+            if isinstance(link, str):
+                link = {"target_id": link, "relation": "related", "confidence": 1.0,
+                        "created_by": "original", "reason": None}
+            if not isinstance(link, dict) or not isinstance(link.get("target_id"), str):
+                raise TypeError("links must contain structured link objects")
+            links.append(link)
         self._db.execute("""
             INSERT INTO memories
               (id, content, keywords, links, retrieval_count, timestamp,
@@ -208,7 +252,7 @@ class AgenticMemorySystem:
               context=excluded.context, evolution_history=excluded.evolution_history,
               category=excluded.category, tags=excluded.tags
         """, (note.id, note.content, json.dumps(note.keywords, ensure_ascii=False),
-              json.dumps(note.links, ensure_ascii=False), note.retrieval_count,
+               json.dumps(links, ensure_ascii=False), note.retrieval_count,
               note.timestamp, note.last_accessed, note.context,
               json.dumps(note.evolution_history, ensure_ascii=False), note.category,
               json.dumps(note.tags, ensure_ascii=False)))
@@ -308,6 +352,20 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
         with self._db:
             for note in notes:
                 self._save_note(note)
+                self._db.execute("DELETE FROM memory_links WHERE source_id = ?", (note.id,))
+                now = datetime.now().strftime("%Y%m%d%H%M%S")
+                for link in note.links or []:
+                    link = link if isinstance(link, dict) else {"target_id": link}
+                    if link.get("relation", "related") not in ("related", "conflict"):
+                        continue
+                    self._db.execute(
+                        "INSERT OR REPLACE INTO memory_links "
+                        "(source_id,target_id,relation,confidence,reason,created_by,created_at,model) "
+                        "VALUES (?,?,?,?,?,?,?,?)",
+                        (note.id, link["target_id"], link.get("relation", "related"),
+                         float(link.get("confidence", 1.0)), link.get("reason"),
+                         link.get("created_by", "original"), link.get("created_at", now),
+                         link.get("model")))
         for note in notes:
             self._index_note(self.retriever, note)
 
@@ -348,7 +406,14 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
         memory_str = ""
         for memory, _ in self._search_notes(query, k):
             memory_str += self._format_memory(memory)
-            neighbors = [neighbor for link_id in (memory.links or [])
+            link_rows = self._db.execute(
+                "SELECT target_id FROM memory_links WHERE source_id = ?",
+                (memory.id,)).fetchall()
+            link_ids = [row[0] for row in link_rows]
+            if not link_ids:
+                link_ids = [link.get("target_id", link) if isinstance(link, dict) else link
+                            for link in (memory.links or [])]
+            neighbors = [neighbor for link_id in link_ids
                          if (neighbor := self.read(link_id)) is not None]
             for neighbor in neighbors[:k]:
                 memory_str += self._format_memory(neighbor)
@@ -414,6 +479,9 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
         with self._db:
             deleted = self._db.execute(
                 "DELETE FROM memories WHERE id = ?", (memory_id,)).rowcount > 0
+            if deleted:
+                self._db.execute("DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
+                                 (memory_id, memory_id))
         if deleted:
             self.retriever.delete_document(memory_id)
         return deleted
@@ -459,7 +527,14 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
                         for memory, score in hits]
             seen_ids = {memory.id for memory, _ in hits}
             for memory, _ in hits:
-                for link_id in memory.links or []:
+                link_rows = self._db.execute(
+                    "SELECT target_id FROM memory_links WHERE source_id = ?",
+                    (memory.id,)).fetchall()
+                link_ids = [row[0] for row in link_rows]
+                if not link_ids:
+                    link_ids = [link.get("target_id", link) if isinstance(link, dict) else link
+                                for link in (memory.links or [])]
+                for link_id in link_ids:
                     if len(memories) >= k:
                         return memories
                     neighbor = self.read(link_id)
