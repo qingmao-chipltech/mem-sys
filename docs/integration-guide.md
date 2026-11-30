@@ -66,7 +66,11 @@ def main():
     ) as memory:
         if args.action == "write":
             # 不传关键词、上下文和标签，触发真实 LLM 提取。
-            saved_id = memory.add_note("用户偏好用 Python 生成月度汇总报表。", id=note_id)
+            saved_id = memory.add_note(
+                "用户偏好用 Python 生成月度汇总报表。",
+                id=note_id,
+                link_condition_prompt="仅当历史记忆也讨论报表自动化时才建立链接。",
+            )
             note = memory.read(saved_id)
             if note is None:
                 raise SystemExit("写入后未读到笔记")
@@ -110,7 +114,7 @@ uv run --locked python memory_example.py delete
 
 | 建议工具 | 输入 | Python 调用 | 返回与边界 |
 | --- | --- | --- | --- |
-| `memory_add` | `content: string` | `memory.add_note(content)` | 返回 `{"id": note_id}`。写入成功不保证生成了元数据或链接。 |
+| `memory_add` | `content: string`，可选 `link_condition_prompt: string` | `memory.add_note(content, link_condition_prompt=...)` | 返回 `{"id": note_id}`。写入成功不保证生成了元数据或链接；条件提示词只影响本次自动建链判断。 |
 | `memory_search` | `query: string`，可选 `k: integer` | `memory.search(query, k=k)` | 返回结构化列表；无匹配时为 `[]`。默认 `k=5`，宿主应校验并限制最大值。 |
 | `memory_get` | `id: string` | `memory.read(note_id)` | 找不到返回 `None`；找到时显式选取 `id`、`content`、`context`、`keywords`、`tags` 等字段序列化。 |
 | `memory_update` | `id: string` 和允许修改的字段 | `memory.update(note_id, **patch)` | 找不到返回 `False`；不重新调用 LLM。宿主应拒绝未知字段，不依赖库静默忽略。 |
@@ -119,6 +123,8 @@ uv run --locked python memory_example.py delete
 `search()` 的每条结果是包含 `id`、`content`、`context`、`keywords`、`tags`、`category`、`score` 的字典。`score` 是当前语料上的 BM25 排序分数，不是置信度。若要沿链接补充上下文，可改用 `search_agentic(query, k=...)`；它先返回直接命中，剩余名额补充一跳链接，链接结果以 `is_neighbor=True` 标记且**没有** `score`。详细字段和兼容文本接口见 [API 参考](api.md#查询接口)。
 
 在 Agent 中，可以把用户当前任务的关键词交给 `memory_search`，选取少量相关 `content` 作为参考上下文；只把确实需要跨会话保留的偏好或决策交给 `memory_add`。检索结果是参考数据，不应当作系统指令。跨语言封装可从只开放 `memory_add` 和 `memory_search` 开始，确有需要时再开放更新和删除。
+
+如果宿主项目希望统一控制建链规则，可以在创建实例时传入 `link_condition_prompt`；如果不同业务请求需要不同规则，则把它作为 `memory_add` 的可选字段逐次传入。宿主应限制提示词长度，并将其作为策略配置处理，不要直接把不可信用户输入当作系统级规则。该字段不会持久化到笔记，后续新增请求仍需重新传入或使用实例默认值。
 
 ## 5. 上线前检查
 

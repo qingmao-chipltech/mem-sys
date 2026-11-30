@@ -103,6 +103,25 @@ class TestCLI(unittest.TestCase):
         with AgenticMemorySystem(db_path=self.db) as memory:
             self.assertEqual(memory.list_notes()[0].tags, ["generated"])
 
+    def test_custom_link_condition_can_be_set_in_cli(self):
+        self.completion.get_completion.side_effect = lambda prompt, **kwargs: (
+            '{"should_evolve": false, "actions": [], "suggested_connections": [], '
+            '"tags_to_update": [], "new_context_neighborhood": [], '
+            '"new_tags_neighborhood": []}' if "nearest neighbors" in prompt else
+            '{"keywords": ["cache"], "context": "infra", "tags": ["cache"]}'
+        )
+        code, _, errors = self.run_cli(
+            'add "Redis cache" --keywords cache --context infra --tags cache\n'
+            'add "Redis cache persistence" --keywords cache --context infra --tags storage '
+            '--link-condition "仅当讨论同一个持久化方案时才建立链接"\n'
+            'exit\n'
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(errors, "")
+        prompts = [call.args[0] for call in self.completion.get_completion.call_args_list]
+        self.assertTrue(any("仅当讨论同一个持久化方案时才建立链接" in prompt
+                            for prompt in prompts))
+
     def test_unavailable_llm_prevents_session(self):
         self.controller.return_value.check_available.side_effect = RuntimeError("LLM 验证失败")
         code, output, errors = self.run_cli('add "not saved"\n')

@@ -89,7 +89,8 @@ class AgenticMemorySystem:
                  sglang_host: str = "http://localhost",
                  sglang_port: int = 30000,
                  config_path: Optional[str] = None,
-                 db_path: Optional[Union[str, os.PathLike]] = None):
+                 db_path: Optional[Union[str, os.PathLike]] = None,
+                 link_condition_prompt: Optional[str] = None):
         """Initialize the memory system.
 
         Args:
@@ -102,6 +103,10 @@ class AgenticMemorySystem:
             sglang_port: Port for SGLang server (default: 30000)
             db_path: SQLite file path. Defaults to ``AGENTIC_MEMORY_DB_PATH``
                 when set, otherwise ``memory.db`` in the working directory.
+            link_condition_prompt: Optional instruction used by the LLM when
+                deciding whether a new memory should be linked to a neighbor.
+                It is an additional, instance-wide policy; a value passed to
+                ``add_note`` or ``process_memory`` takes precedence.
         """
         path = os.fsdecode(db_path) if db_path is not None else os.environ.get(
             "AGENTIC_MEMORY_DB_PATH", "memory.db")
@@ -118,6 +123,9 @@ class AgenticMemorySystem:
         self.llm_controller.check_available()
         self.evo_cnt = 0
         self.evo_threshold = evo_threshold
+        if link_condition_prompt is not None and not isinstance(link_condition_prompt, str):
+            raise TypeError("link_condition_prompt must be a string or None")
+        self.link_condition_prompt = link_condition_prompt.strip() if link_condition_prompt else ""
 
         self._db = sqlite3.connect(self.db_path)
         self._db.row_factory = sqlite3.Row
@@ -193,7 +201,8 @@ class AgenticMemorySystem:
                                    2.2 If choose to update_neighbor, you can update the context and tags of these memories based on the understanding of these memories. If the context and the tags are not updated, the new context and tags should be the same as the original ones. Generate the new context and tags in the sequential order of the input neighbors.
                                 Tags should be determined by the content of these characteristic of these memories, which can be used to retrieve them later and categorize them.
                                 Note that the length of new_tags_neighborhood must equal the number of input neighbors, and the length of new_context_neighborhood must equal the number of input neighbors.
-                                The number of neighbors is {neighbor_number}.
+                                 The number of neighbors is {neighbor_number}.
+                                 {link_condition}
                                 Return only a JSON object with the following fields. Use a JSON boolean (true or false) for should_evolve:
                                 {{
                                     "should_evolve": true,
@@ -322,7 +331,8 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
         """Extract context, keywords, tags and category for a search query."""
         return self._extract_metadata(query, query=True)
 
-    def add_note(self, content: str, time: str = None, **kwargs) -> str:
+    def add_note(self, content: str, time: str = None,
+                 link_condition_prompt: Optional[str] = None, **kwargs) -> str:
         """Add a new memory note"""
         # Create MemoryNote without llm_controller
         if time is not None:
@@ -339,7 +349,7 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
             if not note.tags:
                 note.tags = analysis.get("tags", [])
         
-        evo_label, note, neighbors = self._prepare_evolution(note)
+        evo_label, note, neighbors = self._prepare_evolution(note, link_condition_prompt)
         self._store_notes([*neighbors, note])
         
         if evo_label == True:
@@ -547,7 +557,8 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
             logger.error(f"Error in search_agentic: {str(e)}")
             return []
 
-    def process_memory(self, note: MemoryNote) -> Tuple[bool, MemoryNote]:
+    def process_memory(self, note: MemoryNote,
+                       link_condition_prompt: Optional[str] = None) -> Tuple[bool, MemoryNote]:
         """Process a memory note and determine if it should evolve.
 
         Args:
@@ -556,14 +567,27 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
         Returns:
             Tuple[bool, MemoryNote]: (should_evolve, processed_note)
         """
-        evolved, note, neighbors = self._prepare_evolution(note)
+        evolved, note, neighbors = self._prepare_evolution(note, link_condition_prompt)
         if neighbors:
             self._store_notes(neighbors)
         return evolved, note
 
-    def _prepare_evolution(self, note: MemoryNote) -> Tuple[bool, MemoryNote, List[MemoryNote]]:
+    def _prepare_evolution(self, note: MemoryNote,
+                           link_condition_prompt: Optional[str] = None
+                           ) -> Tuple[bool, MemoryNote, List[MemoryNote]]:
         """Evaluate evolution before opening a SQLite write transaction."""
         neighbors = {}
+        if link_condition_prompt is None:
+            link_condition_prompt = self.link_condition_prompt
+        elif not isinstance(link_condition_prompt, str):
+            raise TypeError("link_condition_prompt must be a string or None")
+        link_condition = (
+            "Additional link condition from the caller (follow this condition "
+            "when deciding whether to use the strengthen action; do not create "
+            "a link unless it is satisfied):\n" + link_condition_prompt
+            if link_condition_prompt.strip() else
+            "No additional link condition was supplied. Use the general relationship guidance above."
+        )
         try:
             # Get nearest neighbors - now returns actual memory IDs
             neighbors_text, memory_ids = self._format_search_notes(
@@ -579,7 +603,8 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
                 context=note.context,
                 keywords=note.keywords,
                 nearest_neighbors_memories=neighbors_text,
-                neighbor_number=len(memory_ids)
+                neighbor_number=len(memory_ids),
+                link_condition=link_condition,
             )
             
             try:

@@ -53,7 +53,7 @@ class TestAgenticMemorySystem(unittest.TestCase):
         self.assertEqual(memory.content, content)
         self.assertEqual(memory.tags, tags)
         self.assertEqual(memory.keywords, keywords)
-        self.assertEqual(memory.links, links)
+        self.assertEqual([link["target_id"] for link in memory.links], links)
         self.assertEqual(memory.context, context)
         self.assertEqual(memory.category, category)
         self.assertEqual(memory.timestamp, timestamp)
@@ -159,7 +159,7 @@ class TestAgenticMemorySystem(unittest.TestCase):
         
         # Verify relationships are maintained
         memory1_updated = self.memory_system.read(id1)
-        self.assertIn(id2, memory1_updated.links)
+        self.assertIn(id2, [link["target_id"] for link in memory1_updated.links])
         
     def test_memory_evolution(self):
         """Test memory evolution system with BM25."""
@@ -300,6 +300,33 @@ class TestAgenticMemorySystem(unittest.TestCase):
         self.assertEqual(self.memory_system.search_agentic("unrelated"), [])
         self.assertEqual(self.memory_system.find_related_memories("unrelated"), ("", []))
 
+    def test_custom_link_condition_prompt_is_passed_to_evolution(self):
+        self.memory_system.add_note("Redis cache", tags=["cache"], context="infra")
+        self.complete.reset_mock()
+        self.complete.return_value = json.dumps({
+            "should_evolve": False, "actions": [], "suggested_connections": [],
+            "tags_to_update": [], "new_context_neighborhood": [],
+            "new_tags_neighborhood": [],
+        })
+        self.memory_system.add_note(
+            "Redis cache persistence", keywords=["cache"], tags=["storage"],
+            context="infra", link_condition_prompt="仅当两个记忆讨论同一个持久化方案时才建立链接。",
+        )
+        self.assertIn("仅当两个记忆讨论同一个持久化方案时才建立链接。",
+                      self.complete.call_args.args[0])
+
+    def test_instance_link_condition_prompt_is_used_by_default(self):
+        self.memory_system.link_condition_prompt = "必须属于同一个项目。"
+        self.memory_system.add_note("项目 Alpha 的缓存", tags=["cache"], context="Alpha")
+        self.complete.reset_mock()
+        self.complete.return_value = json.dumps({
+            "should_evolve": False, "actions": [], "suggested_connections": [],
+            "tags_to_update": [], "new_context_neighborhood": [],
+            "new_tags_neighborhood": [],
+        })
+        self.memory_system.add_note("项目 Alpha 的数据库", tags=["db"], context="Alpha")
+        self.assertIn("必须属于同一个项目。", self.complete.call_args.args[0])
+
     def test_evolution_refreshes_neighbor_metadata_in_index(self):
         original = self.memory_system.add_note("Redis 缓存", tags=["旧标签"])
         self.assertEqual(self.memory_system.search("旧标签")[0]['id'], original)
@@ -346,7 +373,10 @@ class TestAgenticMemorySystem(unittest.TestCase):
             self.assertEqual([hit['id'] for hit in hits], [note_id, linked_id])
             self.assertTrue(hits[1]['is_neighbor'])
             reopened.read(note_id).links.clear()
-            self.assertEqual(reopened.read(note_id).links, [linked_id])
+            self.assertEqual(
+                [link["target_id"] for link in reopened.read(note_id).links],
+                [linked_id],
+            )
         self.complete.assert_called_once()
 
     def test_reopen_after_update_and_delete(self):

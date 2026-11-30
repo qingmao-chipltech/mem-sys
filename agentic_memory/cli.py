@@ -49,6 +49,8 @@ def _command_parser():
 
     add = commands.add_parser("add", help="新增记忆")
     add.add_argument("content", type=_text, help="记忆正文")
+    add.add_argument("--link-condition", dest="link_condition_prompt",
+                     help="本次新增的自定义建链条件提示词")
     update = commands.add_parser("update", help="修改记忆（未指定的字段保持不变）")
     update.add_argument("id")
     update.add_argument("--content", type=_text, help="新正文")
@@ -167,6 +169,8 @@ def main(argv=None):
     parser.add_argument("--decisions", help="dry-run 决策文件路径")
     parser.add_argument("--db-path", help="SQLite 文件（默认读取 AGENTIC_MEMORY_DB_PATH，否则使用 memory.db）")
     parser.add_argument("--config", type=Path, help="LLM JSON 配置文件（启动时必须验证 LLM 可用）")
+    parser.add_argument("--link-condition", dest="link_condition_prompt",
+                        help="交互会话默认使用的自定义建链条件提示词")
     args = parser.parse_args(argv)
     if args.merge:
         if not args.output:
@@ -183,7 +187,8 @@ def main(argv=None):
     if args.config is not None and not args.config.is_file():
         parser.error(f"找不到 LLM 配置文件：{args.config}")
     try:
-        with AgenticMemorySystem(db_path=args.db_path, config_path=args.config) as memory:
+        with AgenticMemorySystem(db_path=args.db_path, config_path=args.config,
+                                 link_condition_prompt=args.link_condition_prompt) as memory:
             return _shell(memory)
     except (ValueError, ImportError, OSError, sqlite3.Error, RuntimeError) as exc:
         print(f"无法启动记忆系统：{exc}", file=sys.stderr)

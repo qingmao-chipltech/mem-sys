@@ -14,6 +14,7 @@
 | `evo_threshold` | `100` | 当前实例累计每发生这么多次 `should_evolve` 为真的演化，就从 SQLite 重建一次检索索引；不是开始演化所需的笔记数，应传正整数 |
 | `model_name` | `None` | 旧版嵌入模型参数，已弃用，传值会触发弃用警告且不影响检索 |
 | `db_path` | `AGENTIC_MEMORY_DB_PATH` 或 `memory.db` | SQLite 文件路径，显式传参优先。父目录需已存在；不支持空路径、`:memory:` 或 SQLite URI |
+| `link_condition_prompt` | `None` | 自定义建链条件提示词。设置后，新增记忆的 LLM 演化判断只有在满足该条件时才应执行 `strengthen` 建链 |
 
 CLI 和 Python API 都会在打开 SQLite 前验证配置的 LLM 能否返回预期的 JSON；探测请求不包含笔记内容。从 SQLite 恢复 BM25 语料本身不调用模型。用完后调用 `close()`，或用 `with AgenticMemorySystem(db_path="./memory.db") as memory:` 自动关闭连接。重启时使用相同文件路径即可恢复数据。
 
@@ -21,18 +22,48 @@ CLI 和 Python API 都会在打开 SQLite 前验证配置的 LLM 能否返回预
 
 | 方法 | 返回值与行为 |
 | --- | --- |
-| `add_note(content, time=None, **kwargs)` | 返回笔记 ID。`kwargs` 接受 `MemoryNote` 的其他构造字段；`time` 非 `None` 时覆盖 `timestamp`。使用已有 ID 会替换该 ID 对应的笔记，局部修改应使用 `update` |
+| `add_note(content, time=None, link_condition_prompt=None, **kwargs)` | 返回笔记 ID。`link_condition_prompt` 是本次调用的自定义建链条件，优先于构造函数默认值；`kwargs` 接受 `MemoryNote` 的其他构造字段；`time` 非 `None` 时覆盖 `timestamp`。使用已有 ID 会替换该 ID 对应的笔记，局部修改应使用 `update` |
 | `read(memory_id)` | 从 SQLite 返回一个 `MemoryNote` 对象，找不到时返回 `None`。直接修改返回的对象不会写入，请使用 `update` |
 | `list_notes(limit=20, offset=0)` | 按写入顺序从新到旧分页返回 `MemoryNote` 对象；同一笔记的修改不改变排序。要求 `limit >= 1`、`offset >= 0` |
 | `update(memory_id, **kwargs)` | 找不到返回 `False`；否则更新已有字段并刷新索引，返回 `True`。忽略 `id` 和未知字段。不会重新提取元数据或运行演化；修改正文时可按需一并更新关联元数据 |
 | `delete(memory_id)` | 从存储和索引中删除该笔记，成功为 `True`，不存在为 `False`。不会清理其他笔记中的旧链接，扩展查询会跳过不存在的目标 |
 | `consolidate_memories()` | 从 SQLite 重建当前实例的检索索引，不调用 LLM，也不合并或删除笔记 |
 
+### 自定义建链条件
+
+`link_condition_prompt` 用于把业务侧的建链规则传给记忆演化模型。它不是正则表达式或本地过滤器，而是会被放入演化提示词，由模型据此决定是否选择 `strengthen` 动作。
+
+```python
+with AgenticMemorySystem(
+    db_path="./memory.db",
+    link_condition_prompt="仅当两个记忆属于同一个项目，并且存在直接依赖关系时才建立链接。",
+) as memory:
+    memory.add_note("项目 Alpha 的数据库迁移方案")
+
+    # 单次规则优先于构造函数中的默认规则
+    memory.add_note(
+        "项目 Beta 的缓存方案",
+        link_condition_prompt="只有讨论同一个项目的相同组件时才建立链接。",
+    )
+```
+
+也可以在处理已有 `MemoryNote` 时传入单次规则：
+
+```python
+should_evolve, processed = memory.process_memory(
+    note,
+    link_condition_prompt="仅当新旧记忆存在明确因果关系时才建立链接。",
+)
+```
+
+该规则只影响自动 `strengthen` 建链，不改变 BM25 候选范围，不删除已有链接，也不影响 `update_neighbor` 对历史笔记元数据的更新。没有候选笔记时不会调用演化模型。
+
 `MemoryNote` 字段：
 
 - `content` 是正文；`id` 未提供时自动生成 UUID。
 - `keywords`、`tags` 是字符串列表，初始为 `[]`；`context` 默认为 `"General"`。新增时，模型只补全这三个字段，不覆盖已提供的非默认值。`category` 由调用者手动设置，未设置时为空字符串。
 - `links` 推荐使用笔记 ID 列表，表示从当前笔记出发的链接。不会自动建立反向链接。可以在新增时用 `links=[existing_id]` 手工指定，也可以用 `update` 修改。
+- `link_condition_prompt` 不会保存到笔记内容中，只影响本次新增（或 `process_memory`）的 LLM 建链判断；它是补充规则，不会改变候选笔记召回范围，也不会删除手工指定的链接。
 - `timestamp`、`last_accessed` 默认是创建对象时的本地时间字符串（`YYYYMMDDHHMM`，精确到分钟）。
 - `retrieval_count` 默认为 `0`，`evolution_history` 默认为 `[]`。当前实现不会在读取或检索时自动维护 `retrieval_count`、`last_accessed`，也不会自动记录演化历史。
 

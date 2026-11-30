@@ -26,7 +26,7 @@ uv 按 `uv.lock` 同步项目环境，无需手动激活。项目依赖声明在
 
 ### 交互式命令行
 
-先按 [LLM 后端配置](llm-configuration.md) 配置可用的模型，再执行 `uv run --locked agentic-memory --db-path ./project-memory.db`。启动时会发送一条不包含记忆内容的探测请求；如果模型无法正常响应，CLI 不会进入交互界面。使用自定义配置文件时加上 `--config ./config/llm_config.json`。
+先按 [LLM 后端配置](llm-configuration.md) 配置可用的模型，再执行 `uv run --locked agentic-memory --db-path ./project-memory.db`。启动时会发送一条不包含记忆内容的探测请求；如果模型无法正常响应，CLI 不会进入交互界面。使用自定义配置文件时加上 `--config ./config/llm_config.json`。如果希望为本次会话设置默认建链规则，可使用 `--link-condition`。
 
 不传 `--db-path` 时，优先使用 `AGENTIC_MEMORY_DB_PATH`，否则使用当前目录的 `memory.db`。写入立即保存，重启时打开同一文件即可继续操作。
 
@@ -34,7 +34,7 @@ uv 按 `uv.lock` 同步项目环境，无需手动激活。项目依赖声明在
 
 ```text
 help
-add "用户喜欢用 Python 生成月度报表" --tags "用户偏好,报表"
+add "用户喜欢用 Python 生成月度报表" --tags "用户偏好,报表" --link-condition "仅当历史记忆也讨论报表自动化时才建立链接"
 list --limit 10 --offset 0
 search "月度报表" -k 3
 show ID
@@ -43,7 +43,7 @@ delete ID
 exit
 ```
 
-用 `help update` 等命令查看参数；含空格的正文或检索词请加引号。`add` 和 `update` 均接受 `--keywords`、`--tags`、`--context` 和 `--category`；列表字段用英文逗号分隔，`update ID --tags ""` 可以清空标签。删除时需输入 `y` 或 `yes` 确认，直接回车会取消。用 `search --agentic "月度报表"` 可以用已保存的关联笔记补充 BM25 结果。
+用 `help update` 等命令查看参数；含空格的正文或检索词请加引号。`add` 和 `update` 均接受 `--keywords`、`--tags`、`--context` 和 `--category`；`add` 额外接受 `--link-condition`，用于覆盖本次新增的建链条件。启动参数 `--link-condition` 可设置整个会话的默认条件。列表字段用英文逗号分隔，`update ID --tags ""` 可以清空标签。删除时需输入 `y` 或 `yes` 确认，直接回车会取消。用 `search --agentic "月度报表"` 可以用已保存的关联笔记补充 BM25 结果。
 
 在交互终端中，按 ↑ 调出较早的命令，按 ↓ 返回较新的命令；可编辑后再按回车执行。历史只保留在本次会话的内存中，不会写入磁盘。新增时，新笔记及匹配的历史笔记可能发送给所配置的 LLM 后端。
 
@@ -68,6 +68,7 @@ note_id = memory.add_note(
     keywords=["Python", "数据分析"],
     context="用户的工作习惯",
     tags=["报表自动化"],
+    link_condition_prompt="仅当历史记忆也讨论报表自动化时才建立链接。",
 )
 
 note = memory.read(note_id)
@@ -85,6 +86,8 @@ memory.close()  # 也可使用 with AgenticMemorySystem(...) as memory:
 ```
 
 构造实例时会验证所选 LLM 后端。若数据库为空且首条笔记提供了完整元数据，这次新增不会额外请求模型。若省略元数据，例如 `memory.add_note("用户喜欢用 Pandas 生成汇总表。")`，系统会调用 LLM 补全。即使填写完整，新增笔记只要命中历史笔记，也仍可能因演化而调用 LLM。
+
+`link_condition_prompt` 是传给记忆演化模型的额外建链规则。它只约束是否执行 `strengthen`，不改变候选召回范围，也不影响手工传入的 `links`。构造函数中的默认规则可被单次 `add_note` 参数覆盖；未设置时使用系统原有的通用关系判断。
 
 配置好真实后端后，可按 [LLM 配置说明](../config/README.md#验证真实-llm) 验证首条笔记的元数据提取。
 

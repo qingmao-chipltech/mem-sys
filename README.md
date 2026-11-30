@@ -30,6 +30,7 @@ For more details, please refer to our paper: [A-MEM: Agentic Memory for LLM Agen
 - 🌐 Interconnected knowledge networks
 - 🧬 Continuous memory evolution and refinement
 - 🤖 Agent-driven decision making for adaptive memory management
+- 🎛️ Custom link-condition prompts for application-specific auto-linking policies
 
 ## Framework 🏗️
 
@@ -85,7 +86,8 @@ from agentic_memory.memory_system import AgenticMemorySystem
 # `model_name` is accepted for backward compatibility but is deprecated and ignored.
 memory_system = AgenticMemorySystem(
     llm_backend="openai",           # LLM backend (openai/ollama/sglang/openrouter)
-    llm_model="gpt-4o-mini"         # LLM model name
+    llm_model="gpt-4o-mini",        # LLM model name
+    link_condition_prompt="仅当两个记忆属于同一个项目时才建立链接。"
 )
 
 # OR initialize with SGLang for faster local inference 🚀
@@ -112,7 +114,8 @@ memory_system = AgenticMemorySystem(
 # Add Memories with Automatic LLM Analysis ✨
 # Simple addition - LLM generates keywords, context, and tags; category is left blank
 memory_id1 = memory_system.add_note(
-    "Machine learning algorithms use neural networks to process complex datasets and identify patterns."
+    "Machine learning algorithms use neural networks to process complex datasets and identify patterns.",
+    link_condition_prompt="仅当历史记忆讨论同一个数据集或模型时才建立链接。"
 )
 
 # Check the automatically generated metadata
@@ -171,6 +174,7 @@ memory_system.delete(memory_id3)
 # 3. Updating tags, context, and connections based on related memories
 # 4. Creating semantic links between memories
 # Evolution is considered when adding a note whose content matches existing notes.
+# link_condition_prompt can constrain the automatic strengthen/link decision.
 # update() only changes fields and refreshes the index.
 ```
 
