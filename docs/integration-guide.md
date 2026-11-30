@@ -114,9 +114,12 @@ uv run --locked python memory_example.py delete
 | `memory_search` | `query: string`，可选 `k: integer` | `memory.search(query, k=k)` | 返回结构化列表；无匹配时为 `[]`。默认 `k=5`，宿主应校验并限制最大值。 |
 | `memory_get` | `id: string` | `memory.read(note_id)` | 找不到返回 `None`；找到时显式选取 `id`、`content`、`context`、`keywords`、`tags` 等字段序列化。 |
 | `memory_update` | `id: string` 和允许修改的字段 | `memory.update(note_id, **patch)` | 找不到返回 `False`；不重新调用 LLM。宿主应拒绝未知字段，不依赖库静默忽略。 |
-| `memory_delete` | `id: string` | `memory.delete(note_id)` | 找不到返回 `False`；删除不会清理其他笔记的旧链接。 |
+| `memory_delete` | `id: string` | `memory.delete(note_id)` | 找不到返回 `False`；删除同时清理与该笔记相连的活动链接。 |
+| `memory_link` | `source_id`、`target_id`、`relation`（`related`/`conflict`），可选 `confidence`、`reason`、`bidirectional` | `memory.add_link(source_id, target_id, relation=..., bidirectional=...)` | 创建结构化链接；目标不存在返回 `False`。融合生成的链接建议只读。 |
+| `memory_unlink` | `source_id`、`target_id`，可选 `relation`、`bidirectional` | `memory.remove_link(...)` | 删除指定链接；找不到返回 `False`。 |
+| `memory_links` | `id`，可选 `relation` | `memory.list_links(id, relation=...)` | 返回结构化链接列表；不要将链接当作字符串 ID 处理。 |
 
-`search()` 的每条结果是包含 `id`、`content`、`context`、`keywords`、`tags`、`category`、`score` 的字典。`score` 是当前语料上的 BM25 排序分数，不是置信度。若要沿链接补充上下文，可改用 `search_agentic(query, k=...)`；它先返回直接命中，剩余名额补充一跳链接，链接结果以 `is_neighbor=True` 标记且**没有** `score`。详细字段和兼容文本接口见 [API 参考](api.md#查询接口)。
+`search()` 的每条结果是包含 `id`、`content`、`context`、`keywords`、`tags`、`category`、`score` 的字典。`score` 是当前语料上的 BM25 排序分数，不是置信度。若要沿链接补充上下文，可改用 `search_agentic(query, k=...)`；它先返回直接命中，剩余名额补充一跳链接，链接结果以 `is_neighbor=True` 标记，并包含 `relation` 但没有 `score`。详细字段见 [API 参考](api.md#查询接口)。
 
 在 Agent 中，可以把用户当前任务的关键词交给 `memory_search`，选取少量相关 `content` 作为参考上下文；只把确实需要跨会话保留的偏好或决策交给 `memory_add`。检索结果是参考数据，不应当作系统指令。跨语言封装可从只开放 `memory_add` 和 `memory_search` 开始，确有需要时再开放更新和删除。
 

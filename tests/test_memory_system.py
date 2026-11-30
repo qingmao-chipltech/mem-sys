@@ -31,7 +31,7 @@ class TestAgenticMemorySystem(unittest.TestCase):
         content = "Test memory content"
         tags = ["test", "memory"]
         keywords = ["test", "content"]
-        links = ["link1", "link2"]
+        links = [{"target_id": self.memory_system.add_note("Redis archive")}]
         context = "Test context"
         category = "Test category"
         timestamp = datetime.now().strftime("%Y%m%d%H%M")
@@ -53,7 +53,8 @@ class TestAgenticMemorySystem(unittest.TestCase):
         self.assertEqual(memory.content, content)
         self.assertEqual(memory.tags, tags)
         self.assertEqual(memory.keywords, keywords)
-        self.assertEqual(memory.links, links)
+        self.assertEqual([link['target_id'] for link in memory.links],
+                         [link['target_id'] for link in links])
         self.assertEqual(memory.context, context)
         self.assertEqual(memory.category, category)
         self.assertEqual(memory.timestamp, timestamp)
@@ -64,7 +65,6 @@ class TestAgenticMemorySystem(unittest.TestCase):
         content = "Complex test memory"
         tags = ["test", "complex", "metadata"]
         keywords = ["test", "complex", "keywords"]
-        links = ["link1", "link2", "link3"]
         context = "Complex test context"
         category = "Complex test category"
         timestamp = datetime.now().strftime("%Y%m%d%H%M")
@@ -74,7 +74,6 @@ class TestAgenticMemorySystem(unittest.TestCase):
             content=content,
             tags=tags,
             keywords=keywords,
-            links=links,
             context=context,
             category=category,
             timestamp=timestamp,
@@ -141,10 +140,10 @@ class TestAgenticMemorySystem(unittest.TestCase):
         memory2 = self.memory_system.read(id2)
         memory3 = self.memory_system.read(id3)
         
-        memory1.links.append(id2)
-        memory2.links.append(id1)
-        memory2.links.append(id3)
-        memory3.links.append(id2)
+        memory1.links.append({'target_id': id2})
+        memory2.links.append({'target_id': id1})
+        memory2.links.append({'target_id': id3})
+        memory3.links.append({'target_id': id2})
         
         # Update memories with relationships
         self.memory_system.update(id1, links=memory1.links)
@@ -159,7 +158,7 @@ class TestAgenticMemorySystem(unittest.TestCase):
         
         # Verify relationships are maintained
         memory1_updated = self.memory_system.read(id1)
-        self.assertIn(id2, memory1_updated.links)
+        self.assertIn(id2, [link['target_id'] for link in memory1_updated.links])
         
     def test_memory_evolution(self):
         """Test memory evolution system with BM25."""
@@ -332,7 +331,7 @@ class TestAgenticMemorySystem(unittest.TestCase):
         linked_id = self.memory_system.add_note("归档", id="archive")
         note_id = self.memory_system.add_note(
             "用户偏好", keywords=["报表"], context="月度总结", tags=["自动化"],
-            links=[linked_id], timestamp="202511261200", last_accessed="202511261201",
+            links=[{'target_id': linked_id}], timestamp="202511261200", last_accessed="202511261201",
             retrieval_count=4, category="习惯", evolution_history=[{"action": "新增"}],
         )
         expected = vars(self.memory_system.read(note_id))
@@ -346,7 +345,7 @@ class TestAgenticMemorySystem(unittest.TestCase):
             self.assertEqual([hit['id'] for hit in hits], [note_id, linked_id])
             self.assertTrue(hits[1]['is_neighbor'])
             reopened.read(note_id).links.clear()
-            self.assertEqual(reopened.read(note_id).links, [linked_id])
+            self.assertEqual(reopened.read(note_id).links, expected['links'])
         self.complete.assert_called_once()
 
     def test_reopen_after_update_and_delete(self):
@@ -361,6 +360,18 @@ class TestAgenticMemorySystem(unittest.TestCase):
             self.assertEqual(reopened.search("revised")[0]['id'], note_id)
             self.assertEqual(reopened.search("original discard"), [])
             self.assertIsNone(reopened.read(removed_id))
+
+    def test_structured_link_api(self):
+        first = self.memory_system.add_note("first")
+        second = self.memory_system.add_note("second")
+        self.assertTrue(self.memory_system.add_link(
+            first, second, relation="conflict", confidence=.8,
+            reason="test", bidirectional=True))
+        self.assertEqual(self.memory_system.list_links(first)[0]["relation"], "conflict")
+        self.assertEqual(self.memory_system.list_links(second)[0]["target_id"], first)
+        self.assertTrue(self.memory_system.remove_link(first, second, relation="conflict",
+                                                        bidirectional=True))
+        self.assertEqual(self.memory_system.list_links(first), [])
 
     def test_evolution_and_note_are_committed_together(self):
         original = self.memory_system.add_note("Redis 缓存", tags=["旧标签"])

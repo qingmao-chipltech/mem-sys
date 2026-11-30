@@ -57,6 +57,22 @@ def _command_parser():
         command.add_argument("--context", help="上下文")
         command.add_argument("--category", help="手动设置分类（新增时不填则留空）")
 
+    link = commands.add_parser("link", help="创建结构化链接")
+    link.add_argument("source_id")
+    link.add_argument("target_id")
+    link.add_argument("--relation", choices=("related", "conflict"), default="related")
+    link.add_argument("--confidence", type=float)
+    link.add_argument("--reason")
+    link.add_argument("--both", action="store_true", help="同时创建反向链接")
+    unlink = commands.add_parser("unlink", help="删除结构化链接")
+    unlink.add_argument("source_id")
+    unlink.add_argument("target_id")
+    unlink.add_argument("--relation", choices=("related", "conflict"))
+    unlink.add_argument("--both", action="store_true", help="同时删除反向链接")
+    links = commands.add_parser("links", help="列出结构化链接")
+    links.add_argument("id")
+    links.add_argument("--relation", choices=("related", "conflict"))
+
     listing = commands.add_parser("list", help="按写入顺序从新到旧列出记忆")
     listing.add_argument("--limit", type=_positive, default=20, help="每页条数（默认 20）")
     listing.add_argument("--offset", type=_nonnegative, default=0, help="跳过的条数（默认 0）")
@@ -89,6 +105,20 @@ def _run_command(memory, args):
             print(f"已更新：{args.id}")
         else:
             print(f"未找到记忆：{args.id!r}")
+    elif command == "link":
+        if memory.add_link(args.source_id, args.target_id, relation=args.relation,
+                           confidence=args.confidence, reason=args.reason,
+                           bidirectional=args.both):
+            print("已创建链接。")
+        else:
+            print("源记忆或目标记忆不存在。")
+    elif command == "unlink":
+        print("已删除链接。" if memory.remove_link(
+            args.source_id, args.target_id, relation=args.relation,
+            bidirectional=args.both) else "未找到链接。")
+    elif command == "links":
+        print(json.dumps(memory.list_links(args.id, relation=args.relation),
+                         ensure_ascii=False, indent=2))
     elif command == "list":
         notes = memory.list_notes(limit=args.limit, offset=args.offset)
         if not notes:
@@ -157,7 +187,65 @@ def _shell(memory):
             print(f"操作失败：{exc}", file=sys.stderr)
 
 
+def _merge_parser():
+    """Build the non-interactive database merge parser.
+
+    This is deliberately separate from the interactive parser: adding a
+    subcommand must not change the long-standing ``agentic-memory --db-path``
+    invocation.
+    """
+    parser = argparse.ArgumentParser(
+        prog="agentic-memory merge",
+        description="合并两个 Agentic Memory SQLite 数据库，并输出合并报告。",
+    )
+    parser.add_argument("source_a", metavar="A", help="左侧 SQLite 数据库")
+    parser.add_argument("source_b", metavar="B", help="右侧 SQLite 数据库")
+    parser.add_argument("--output", "-o", metavar="C", required=True,
+                        help="目标 SQLite 数据库（dry-run 时仍用于校验目标路径）")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="只生成候选和决策，不写入目标数据库")
+    parser.add_argument("--decisions", dest="decisions_path", metavar="FILE",
+                        help="决策 JSON 文件；可编辑后再次执行以应用决策")
+    parser.add_argument("--config", dest="config_path", metavar="FILE",
+                        help="远程 LLM 配置 JSON 文件")
+    parser.add_argument("--top-k", type=_positive, default=5,
+                        help="每条笔记从另一库召回的候选数（默认 5）")
+    return parser
+
+
+def _run_merge(argv):
+    parser = _merge_parser()
+    args = parser.parse_args(argv)
+    if args.config_path is not None and not Path(args.config_path).is_file():
+        parser.error(f"找不到 LLM 配置文件：{args.config_path}")
+    from .merge import merge_memory_libraries
+
+    result = merge_memory_libraries(
+        args.source_a,
+        args.source_b,
+        args.output,
+        dry_run=args.dry_run,
+        decisions_path=args.decisions_path,
+        config_path=args.config_path,
+        top_k=args.top_k,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
 def main(argv=None):
+    # Keep the original interactive CLI intact while providing a conventional
+    # non-interactive subcommand for database operations.
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "merge":
+        try:
+            return _run_merge(argv[1:])
+        except KeyboardInterrupt:
+            return 130
+        except (ValueError, ImportError, OSError, sqlite3.Error, RuntimeError) as exc:
+            print(f"合并失败：{exc}", file=sys.stderr)
+            return 1
     parser = argparse.ArgumentParser(description="启动 Agentic Memory 交互式命令行。")
     parser.add_argument("--db-path", help="SQLite 文件（默认读取 AGENTIC_MEMORY_DB_PATH，否则使用 memory.db）")
     parser.add_argument("--config", type=Path, help="LLM JSON 配置文件（启动时必须验证 LLM 可用）")

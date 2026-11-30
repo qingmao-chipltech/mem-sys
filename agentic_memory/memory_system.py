@@ -4,6 +4,7 @@ import warnings
 from datetime import datetime
 from .llm_controller import LLMController
 from .retrievers import BM25Retriever
+from .storage import initialize, put_link, LINK_FIELDS
 import json
 import logging
 import os
@@ -27,7 +28,7 @@ class MemoryNote:
                  content: str,
                  id: Optional[str] = None,
                  keywords: Optional[List[str]] = None,
-                 links: Optional[Dict] = None,
+                 links: Optional[List[Dict[str, Any]]] = None,
                  retrieval_count: Optional[int] = None,
                  timestamp: Optional[str] = None,
                  last_accessed: Optional[str] = None,
@@ -41,7 +42,7 @@ class MemoryNote:
             content (str): The main text content of the memory
             id (Optional[str]): Unique identifier for the memory. If None, a UUID will be generated
             keywords (Optional[List[str]]): Key terms extracted from the content
-            links (Optional[Dict]): References to related memories
+            links: Structured links with target_id and optional relation metadata
             retrieval_count (Optional[int]): Number of times this memory has been accessed
             timestamp (Optional[str]): Creation time in format YYYYMMDDHHMM
             last_accessed (Optional[str]): Last access time in format YYYYMMDDHHMM
@@ -122,22 +123,7 @@ class AgenticMemorySystem:
         self._db = sqlite3.connect(self.db_path)
         self._db.row_factory = sqlite3.Row
         try:
-            with self._db:
-                self._db.execute("""
-                    CREATE TABLE IF NOT EXISTS memories (
-                        id TEXT NOT NULL PRIMARY KEY,
-                        content TEXT NOT NULL,
-                        keywords TEXT NOT NULL,
-                        links TEXT NOT NULL,
-                        retrieval_count INTEGER,
-                        timestamp TEXT,
-                        last_accessed TEXT,
-                        context TEXT,
-                        evolution_history TEXT NOT NULL,
-                        category TEXT,
-                        tags TEXT NOT NULL
-                    )
-                """)
+            initialize(self._db)
             self.consolidate_memories()
         except BaseException:
             self.close()
@@ -176,12 +162,14 @@ class AgenticMemorySystem:
                                 }}
                                  '''
 
-    @staticmethod
-    def _note_from_row(row: sqlite3.Row) -> MemoryNote:
+    def _note_from_row(self, row: sqlite3.Row) -> MemoryNote:
         """Deserialize a database row into the public note object."""
         fields = dict(row)
-        for key in ("keywords", "links", "evolution_history", "tags"):
+        for key in ("keywords", "evolution_history", "tags"):
             fields[key] = json.loads(fields[key])
+        fields['links'] = [dict(link) for link in self._db.execute(
+            f"SELECT {','.join(LINK_FIELDS)} FROM memory_links WHERE source_id = ? ORDER BY rowid",
+            (fields['id'],))]
         # Defaults apply when creating a note, not when restoring stored fields.
         note = MemoryNote.__new__(MemoryNote)
         vars(note).update(fields)
@@ -198,17 +186,17 @@ class AgenticMemorySystem:
                 raise TypeError("keywords and tags must be sequences of strings or None")
         self._db.execute("""
             INSERT INTO memories
-              (id, content, keywords, links, retrieval_count, timestamp,
+              (id, content, keywords, retrieval_count, timestamp,
                last_accessed, context, evolution_history, category, tags)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               content=excluded.content, keywords=excluded.keywords,
-              links=excluded.links, retrieval_count=excluded.retrieval_count,
+              retrieval_count=excluded.retrieval_count,
               timestamp=excluded.timestamp, last_accessed=excluded.last_accessed,
               context=excluded.context, evolution_history=excluded.evolution_history,
               category=excluded.category, tags=excluded.tags
         """, (note.id, note.content, json.dumps(note.keywords, ensure_ascii=False),
-              json.dumps(note.links, ensure_ascii=False), note.retrieval_count,
+              note.retrieval_count,
               note.timestamp, note.last_accessed, note.context,
               json.dumps(note.evolution_history, ensure_ascii=False), note.category,
               json.dumps(note.tags, ensure_ascii=False)))
@@ -308,6 +296,10 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
         with self._db:
             for note in notes:
                 self._save_note(note)
+            for note in notes:
+                self._db.execute('DELETE FROM memory_links WHERE source_id = ?', (note.id,))
+                for link in note.links:
+                    put_link(self._db, note.id, link)
         for note in notes:
             self._index_note(self.retriever, note)
 
@@ -348,8 +340,8 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
         memory_str = ""
         for memory, _ in self._search_notes(query, k):
             memory_str += self._format_memory(memory)
-            neighbors = [neighbor for link_id in (memory.links or [])
-                         if (neighbor := self.read(link_id)) is not None]
+            neighbors = [neighbor for link in memory.links
+                         if (neighbor := self.read(link['target_id'])) is not None]
             for neighbor in neighbors[:k]:
                 memory_str += self._format_memory(neighbor)
         return memory_str
@@ -417,6 +409,56 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
         if deleted:
             self.retriever.delete_document(memory_id)
         return deleted
+
+    def add_link(self, source_id: str, target_id: str, *, relation: str = "related",
+                 confidence: Optional[float] = None, reason: Optional[str] = None,
+                 created_by: str = "manual", model: Optional[str] = None,
+                 bidirectional: bool = False) -> bool:
+        """Create a structured link between two existing memories."""
+        if relation not in ("related", "conflict"):
+            raise ValueError("relation must be 'related' or 'conflict'")
+        if source_id == target_id:
+            raise ValueError("a memory cannot link to itself")
+        if self.read(source_id) is None or self.read(target_id) is None:
+            return False
+        link = {"target_id": target_id, "relation": relation, "confidence": confidence,
+                "reason": reason, "created_by": created_by, "model": model}
+        reverse = dict(link, target_id=source_id)
+        with self._db:
+            put_link(self._db, source_id, link)
+            if bidirectional:
+                put_link(self._db, target_id, reverse)
+        return True
+
+    def remove_link(self, source_id: str, target_id: str, *, relation: Optional[str] = None,
+                    bidirectional: bool = False) -> bool:
+        """Remove one structured link, optionally removing its reverse as well."""
+        if relation is not None and relation not in ("related", "conflict"):
+            raise ValueError("relation must be 'related' or 'conflict'")
+        clause = "source_id = ? AND target_id = ?"
+        params = [source_id, target_id]
+        if relation is not None:
+            clause += " AND relation = ?"
+            params.append(relation)
+        with self._db:
+            removed = self._db.execute(f"DELETE FROM memory_links WHERE {clause}", params).rowcount
+            if bidirectional:
+                reverse = [target_id, source_id]
+                if relation is not None:
+                    reverse.append(relation)
+                self._db.execute(f"DELETE FROM memory_links WHERE {clause}", reverse)
+        return removed > 0
+
+    def list_links(self, memory_id: str, *, relation: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Return structured outgoing links for a memory."""
+        if relation is not None and relation not in ("related", "conflict"):
+            raise ValueError("relation must be 'related' or 'conflict'")
+        query = f"SELECT {','.join(LINK_FIELDS)} FROM memory_links WHERE source_id = ?"
+        params = [memory_id]
+        if relation is not None:
+            query += " AND relation = ?"
+            params.append(relation)
+        return [dict(row) for row in self._db.execute(query, params)]
     
     def _search_raw(self, query: str, k: int = 5, *, analyze: bool = True) -> List[Dict[str, Any]]:
         """Return IDs and BM25 relevance scores (higher is better)."""
@@ -459,13 +501,14 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
                         for memory, score in hits]
             seen_ids = {memory.id for memory, _ in hits}
             for memory, _ in hits:
-                for link_id in memory.links or []:
+                for link in memory.links:
+                    link_id = link['target_id']
                     if len(memories) >= k:
                         return memories
                     neighbor = self.read(link_id)
                     if neighbor is not None and link_id not in seen_ids:
                         memories.append(dict(self._result_fields(neighbor), timestamp=neighbor.timestamp,
-                                             is_neighbor=True))
+                                             is_neighbor=True, relation=link['relation']))
                         seen_ids.add(link_id)
             return memories
         except Exception as e:
@@ -569,7 +612,11 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
                         if action == "strengthen":
                             suggest_connections = response_json["suggested_connections"]
                             new_tags = response_json["tags_to_update"]
-                            note.links.extend(suggest_connections)
+                            existing = {link['target_id'] for link in note.links}
+                            for target in dict.fromkeys(suggest_connections):
+                                if target in memory_ids and target != note.id and target not in existing:
+                                    note.links.append({'target_id': target, 'relation': 'related',
+                                                       'created_by': 'evolution'})
                             note.tags = new_tags
                         elif action == "update_neighbor":
                             new_context_neighborhood = response_json["new_context_neighborhood"]
