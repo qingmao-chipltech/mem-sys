@@ -66,17 +66,24 @@ def _llm_json(controller, prompt, properties, required):
     return value
 
 
-def _classify(controller, left, right, related):
+def _classify(controller, left, right, related, link_condition_prompt=""):
     prompt = f"""Classify the relationship between two memories. Return only JSON.
 Allowed relation values: duplicate, related, conflict, none.
-Do not call memories duplicate when their facts differ by time, condition, project, or scope.
+Do not call memories duplicate when their facts differ by time, condition, project, or scope."""
+    properties = {"relation": {"type": "string", "enum": sorted(RELATIONS)},
+                  "confidence": {"type": "number"}, "reason": {"type": "string"}}
+    if link_condition_prompt:
+        prompt += f"""
+Classify the relationship independently of the custom link condition below.
+Set create_link to true only if the relation is related or conflict AND the condition is satisfied.
+Otherwise set create_link to false. The condition must not change the relation.
+Custom link condition: {json.dumps(link_condition_prompt, ensure_ascii=False)}"""
+        properties["create_link"] = {"type": "boolean"}
+    prompt += f"""
 Memory A: {json.dumps(left, ensure_ascii=False)}
 Memory B: {json.dumps(right, ensure_ascii=False)}
 Related context: {json.dumps(related, ensure_ascii=False)}"""
-    return _llm_json(controller, prompt,
-                     {"relation": {"type": "string", "enum": sorted(RELATIONS)},
-                      "confidence": {"type": "number"}, "reason": {"type": "string"}},
-                     ["relation", "confidence", "reason"])
+    return _llm_json(controller, prompt, properties, list(properties))
 
 
 def _rewrite_duplicate(controller, items, related):
@@ -121,12 +128,20 @@ def _decisions_path(path):
 
 def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
                            decisions_path=None, llm=None, top_k=5,
-                           llm_kwargs=None, library_names=("a", "b")):
+                           llm_kwargs=None, library_names=("a", "b"),
+                           link_condition_prompt: Optional[str] = None):
     """Merge exactly two SQLite memory databases.
 
     ``dry_run`` writes a decision file.  Passing that file on a later run reuses
     its decisions after validating source fingerprints.
+    ``link_condition_prompt`` adds a model-evaluated condition for new cross-library
+    links on freshly classified pairs; reused decisions are not re-evaluated.
+    ``llm_kwargs`` are passed to the LLM controller (e.g. ``config_path``)
+    unless an existing controller is supplied as ``llm``.
     """
+    if link_condition_prompt is not None and not isinstance(link_condition_prompt, str):
+        raise TypeError("link_condition_prompt must be a string or None")
+    link_condition_prompt = (link_condition_prompt or "").strip()
     source_a, source_b, target = map(lambda p: os.path.abspath(os.fspath(p)),
                                      (source_a, source_b, target))
     if source_a == source_b:
@@ -134,6 +149,12 @@ def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
     if os.path.exists(target):
         raise FileExistsError(target)
     paths = [source_a, source_b]
+    decision_file = _decisions_path(decisions_path or (target + ".decisions.json"))
+    for db_path in [*paths, target]:
+        if (os.path.realpath(decision_file) == os.path.realpath(db_path)
+                or (os.path.exists(decision_file) and os.path.exists(db_path)
+                    and os.path.samefile(decision_file, db_path))):
+            raise ValueError("decision file must be separate from source and target databases")
     names = list(library_names)
     fingerprint = [_fingerprint(path) for path in paths]
     all_items = []
@@ -145,7 +166,6 @@ def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
             item["source_key"] = f"{name}:{item['id']}"
             all_items.append(item)
 
-    decision_file = _decisions_path(decisions_path or (target + ".decisions.json"))
     saved = None
     if decision_file and os.path.exists(decision_file) and not dry_run:
         with open(decision_file, encoding="utf-8") as stream:
@@ -183,7 +203,7 @@ def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
         elif controller:
             try:
                 decision = _classify(controller, by_key[candidate["pair"][0]],
-                                     by_key[candidate["pair"][1]], [])
+                                     by_key[candidate["pair"][1]], [], link_condition_prompt)
                 decision["decision_source"] = "llm"
             except Exception as exc:
                 decision = {"relation": "none", "confidence": 0,
@@ -348,7 +368,8 @@ def _write_output(target, output, all_items, decisions, final_id, groups, docume
                        (str(uuid.uuid4()), decision["candidate_id"], decision["pair"][0], decision["pair"][1],
                         decision["relation"], float(decision.get("confidence", 0)), decision.get("reason"),
                         json.dumps(decision, ensure_ascii=False), _now()))
-            if decision["relation"] in ("related", "conflict"):
+            if (decision["relation"] in ("related", "conflict")
+                    and decision.get("create_link", True) is True):
                 a, b = (final_id[x] for x in decision["pair"])
                 for source, target_id in ((a, b), (b, a)):
                     db.execute("INSERT OR REPLACE INTO memory_links VALUES (?,?,?,?,?,?,?,?)",

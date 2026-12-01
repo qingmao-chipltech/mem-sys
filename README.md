@@ -75,6 +75,8 @@ uv run --locked agentic-memory --db-path ./memory.db
 
 Run `help` at the `memory>` prompt. Use ↑ / ↓ to recall commands from the current session. See the [CLI guide](docs/README.md#交互式命令行) for examples.
 
+To merge two SQLite memory libraries, run `help merge` in the interactive shell or use `from agentic_memory import merge_memory_libraries` in Python. Both support a [custom condition for new cross-library links](docs/README.md#合并两个-sqlite-记忆库).
+
 ### Python Usage Examples 💡
 
 Here's how to use the Agentic Memory system for basic operations:

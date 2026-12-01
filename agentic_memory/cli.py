@@ -11,7 +11,7 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.history import InMemoryHistory
 
 from .memory_system import AgenticMemorySystem
-from .merge import merge_memory_libraries
+from . import merge_memory_libraries
 
 
 class CommandParser(argparse.ArgumentParser):
@@ -43,6 +43,12 @@ def _csv(value):
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+def _merge_options(parser, *, output_required=False):
+    parser.add_argument("--output", required=output_required, help="融合目标数据库路径")
+    parser.add_argument("--dry-run", action="store_true", help="只生成可编辑融合决策")
+    parser.add_argument("--decisions", help="融合决策 JSON 文件路径")
+
+
 def _command_parser():
     parser = CommandParser(prog="memory", description="记忆操作：用引号包住含空格的参数。")
     commands = parser.add_subparsers(dest="command", required=True, metavar="命令")
@@ -70,6 +76,12 @@ def _command_parser():
 
     commands.add_parser("show", help="按 ID 查看完整记忆").add_argument("id")
     commands.add_parser("delete", help="按 ID 删除记忆（需确认）").add_argument("id")
+    merge = commands.add_parser("merge", help="将两个 SQLite 记忆库合并到一个新文件")
+    merge.add_argument("source_a", metavar="SOURCE_A", help="第一个源数据库")
+    merge.add_argument("source_b", metavar="SOURCE_B", help="第二个源数据库")
+    _merge_options(merge, output_required=True)
+    merge.add_argument("--link-condition", dest="link_condition_prompt",
+                       help="本次合并的跨库建链条件；不传时使用会话默认值")
     return parser
 
 
@@ -81,7 +93,17 @@ def _preview(content):
 
 def _run_command(memory, args):
     command = args.command
-    if command in ("add", "update"):
+    if command == "merge":
+        rule = args.link_condition_prompt
+        if rule is None:
+            rule = memory.link_condition_prompt
+        result = merge_memory_libraries(
+            args.source_a, args.source_b, args.output, dry_run=args.dry_run,
+            decisions_path=args.decisions, llm=memory.llm_controller,
+            link_condition_prompt=rule,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif command in ("add", "update"):
         fields = {key: value for key, value in vars(args).items()
                   if key not in ("command", "id") and value is not None}
         if command == "add":
@@ -156,7 +178,7 @@ def _shell(memory):
             return 0
         except KeyboardInterrupt:
             print("\n操作已中断。")
-        except (ValueError, TypeError, sqlite3.Error) as exc:
+        except (ValueError, TypeError, OSError, RuntimeError, sqlite3.Error) as exc:
             print(f"操作失败：{exc}", file=sys.stderr)
 
 
@@ -164,28 +186,28 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="启动 Agentic Memory 交互式命令行。")
     parser.add_argument("--merge", nargs=2, metavar=("SOURCE_A", "SOURCE_B"),
                         help="融合两个 SQLite 记忆库，而不是启动交互会话")
-    parser.add_argument("--output", help="融合目标数据库路径")
-    parser.add_argument("--dry-run", action="store_true", help="只生成可编辑融合决策")
-    parser.add_argument("--decisions", help="dry-run 决策文件路径")
+    _merge_options(parser)
     parser.add_argument("--db-path", help="SQLite 文件（默认读取 AGENTIC_MEMORY_DB_PATH，否则使用 memory.db）")
     parser.add_argument("--config", type=Path, help="LLM JSON 配置文件（启动时必须验证 LLM 可用）")
     parser.add_argument("--link-condition", dest="link_condition_prompt",
-                        help="交互会话默认使用的自定义建链条件提示词")
+                        help="自定义建链条件提示词（交互会话默认规则，或融合时的新跨库链接规则）")
     args = parser.parse_args(argv)
+    if args.config is not None and not args.config.is_file():
+        parser.error(f"找不到 LLM 配置文件：{args.config}")
     if args.merge:
         if not args.output:
             parser.error("--merge 必须同时指定 --output")
         try:
-            result = merge_memory_libraries(args.merge[0], args.merge[1], args.output,
-                                             dry_run=args.dry_run,
-                                             decisions_path=args.decisions)
+            result = merge_memory_libraries(
+                *args.merge, args.output, dry_run=args.dry_run, decisions_path=args.decisions,
+                link_condition_prompt=args.link_condition_prompt,
+                llm_kwargs={"config_path": args.config} if args.config is not None else None,
+            )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
-        except (ValueError, FileExistsError, OSError, sqlite3.Error, RuntimeError) as exc:
+        except (ValueError, ImportError, OSError, sqlite3.Error, RuntimeError) as exc:
             print(f"融合失败：{exc}", file=sys.stderr)
             return 1
-    if args.config is not None and not args.config.is_file():
-        parser.error(f"找不到 LLM 配置文件：{args.config}")
     try:
         with AgenticMemorySystem(db_path=args.db_path, config_path=args.config,
                                  link_condition_prompt=args.link_condition_prompt) as memory:

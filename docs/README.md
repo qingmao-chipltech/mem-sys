@@ -10,6 +10,7 @@ Agentic Memory（A-MEM）是一个可嵌入 LLM Agent 的 Python 记忆库。它
 - **元数据生成**：新增笔记时，LLM 可补全缺少的关键词、上下文和标签。也可以手动提供这些字段。
 - **中英文元数据检索**：LLM 先提取查询的上下文、关键词、标签和分类，再使用进程内 BM25 索引按字段匹配。提取失败或没有可用字段时回退到原文检索，无需嵌入模型或向量数据库。
 - **记忆演化**：新增笔记与历史笔记有词项重合时，LLM 可以为新笔记建立链接，或更新相关历史笔记的标签和上下文。检索时可选择沿链接补充结果。
+- **两库合并**：将两个 SQLite 记忆库合并到新文件，支持预览、审核决策以及自定义跨库建链条件。
 - **多种 LLM 后端**：支持 OpenAI、DeepSeek、OpenRouter、Ollama 和 SGLang。
 
 **笔记保存在 SQLite，BM25 索引留在内存。** 默认数据库为当前工作目录下的 `memory.db`。重启后打开同一个文件即可恢复笔记和检索；可用 `db_path` 或环境变量 `AGENTIC_MEMORY_DB_PATH` 指定路径。旧版本仅在内存中且未导出的笔记无法恢复。
@@ -40,6 +41,7 @@ search "月度报表" -k 3
 show ID
 update ID --content "用户喜欢用 Pandas 生成月度报表" --tags "报表"
 delete ID
+help merge
 exit
 ```
 
@@ -90,6 +92,27 @@ memory.close()  # 也可使用 with AgenticMemorySystem(...) as memory:
 `link_condition_prompt` 是传给记忆演化模型的额外建链规则。它只约束是否执行 `strengthen`，不改变候选召回范围，也不影响手工传入的 `links`。构造函数中的默认规则可被单次 `add_note` 参数覆盖；未设置时使用系统原有的通用关系判断。
 
 配置好真实后端后，可按 [LLM 配置说明](../config/README.md#验证真实-llm) 验证首条笔记的元数据提取。
+
+## 合并两个 SQLite 记忆库
+
+合并将两个源库写入一个新数据库，不修改源库。`--link-condition` 让模型只在满足指定条件时为 `related` 或 `conflict` 的跨库候选对新建双向链接；它不改变候选召回、去重、冲突改写或源库已有链接。
+
+在 `memory>` 提示符下，可用 `help merge` 查看参数。合并沿用当前会话的 LLM 配置，不会切换当前打开的数据库：
+
+```text
+merge a.db b.db --output merged.db --link-condition "仅当两条记忆属于同一项目时才建立链接。"
+```
+
+省略 `--link-condition` 时继承启动会话时设置的默认规则；用 `--link-condition ""` 可对本次合并禁用该规则。若没有设置默认规则，则按原有方式建链。
+
+也可以不进入交互会话，直接运行：
+
+```bash
+uv run --locked agentic-memory --merge a.db b.db --output merged.db \
+  --link-condition '仅当两条记忆属于同一项目时才建立链接。'
+```
+
+非交互模式可用 `--config ./memory-llm.json` 指定 LLM 配置。两种模式都支持加 `--dry-run --decisions review.json` 先生成决策。检查或修改 `create_link` 后，去掉 `--dry-run` 并用同一个 `--decisions review.json` 执行合并。复用的决策不会因传入新的建链条件而重新判断；如需更换规则，请重新运行 `--dry-run`。详见 [合并 API](api.md#合并两个记忆库)。
 
 ## 开发与验证
 

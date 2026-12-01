@@ -67,6 +67,23 @@ should_evolve, processed = memory.process_memory(
 - `timestamp`、`last_accessed` 默认是创建对象时的本地时间字符串（`YYYYMMDDHHMM`，精确到分钟）。
 - `retrieval_count` 默认为 `0`，`evolution_history` 默认为 `[]`。当前实现不会在读取或检索时自动维护 `retrieval_count`、`last_accessed`，也不会自动记录演化历史。
 
+## 合并两个记忆库
+
+```python
+from agentic_memory import merge_memory_libraries
+
+result = merge_memory_libraries(
+    "a.db", "b.db", "merged.db",
+    link_condition_prompt="仅当两条记忆属于同一项目时才建立链接。",
+)
+```
+
+这是独立的同步 API，不需要创建 `AgenticMemorySystem`。原导入路径 `agentic_memory.merge` 仍可用。可通过 `llm_kwargs={"config_path": "./memory-llm.json"}` 指定模型配置，或用 `llm` 传入已初始化的 `LLMController`（优先于 `llm_kwargs`）。源库不会被修改，目标路径必须尚不存在。
+
+`link_condition_prompt` 默认为 `None`；空白字符串等同于不传。设置后，模型在判断关系类型的同时返回布尔值 `create_link`。只有关系为 `related` 或 `conflict` 且 `create_link` 为 `true` 时才会创建跨库双向链接。该提示词由模型判断，不是本地过滤器；结果中的 `related` 和 `conflict` 计数仍表示关系判定数，而非链接数。
+
+用 `dry_run=True` 生成决策 JSON，可用 `decisions_path` 指定文件路径（默认是 `<目标路径>.decisions.json`）。正式合并会复用已有文件中的匹配决策：`create_link: false` 会阻止建链，旧决策缺少 `create_link` 时仍按默认行为处理。要用新条件重新判断已有决策，请重新运行 `dry_run=True`。
+
 ## 查询接口
 
 | 方法（默认 `k=5`） | 返回值与行为 |
