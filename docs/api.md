@@ -26,7 +26,7 @@ CLI 和 Python API 都会在打开 SQLite 前验证配置的 LLM 能否返回预
 | `read(memory_id)` | 从 SQLite 返回一个 `MemoryNote` 对象，找不到时返回 `None`。直接修改返回的对象不会写入，请使用 `update` |
 | `list_notes(limit=20, offset=0)` | 按写入顺序从新到旧分页返回 `MemoryNote` 对象；同一笔记的修改不改变排序。要求 `limit >= 1`、`offset >= 0` |
 | `update(memory_id, **kwargs)` | 找不到返回 `False`；否则更新已有字段并刷新索引，返回 `True`。忽略 `id` 和未知字段。不会重新提取元数据或运行演化；修改正文时可按需一并更新关联元数据 |
-| `delete(memory_id)` | 从存储和索引中删除该笔记，成功为 `True`，不存在为 `False`。不会清理其他笔记中的旧链接，扩展查询会跳过不存在的目标 |
+| `delete(memory_id)` | 从存储和索引中删除该笔记，成功为 `True`，不存在为 `False`。会清理关系表及同步缓存中的相关链接 |
 | `consolidate_memories()` | 从 SQLite 重建当前实例的检索索引，不调用 LLM，也不合并或删除笔记 |
 
 ### 自定义建链条件
@@ -62,7 +62,8 @@ should_evolve, processed = memory.process_memory(
 
 - `content` 是正文；`id` 未提供时自动生成 UUID。
 - `keywords`、`tags` 是字符串列表，初始为 `[]`；`context` 默认为 `"General"`。新增时，模型只补全这三个字段，不覆盖已提供的非默认值。`category` 由调用者手动设置，未设置时为空字符串。
-- `links` 推荐使用笔记 ID 列表，表示从当前笔记出发的链接。不会自动建立反向链接。可以在新增时用 `links=[existing_id]` 手工指定，也可以用 `update` 修改。
+- `links` 推荐使用笔记 ID 列表，表示从当前笔记出发的单向链接。不存在的目标、自链接和不支持的关系会被跳过并记录警告。`update(id, links=[...])` 替换全部出链；省略 `links` 保持原样，传 `links=[]` 显式清空。非空列表中若没有任何有效链接，抛出 `ValueError`，本次更新不会写入。
+- `memory_links` 是持久化链接的权威关系表；`memories.links` 只是同步 JSON 缓存。读取笔记时返回的 `links` 由关系表生成。首次升级旧数据库时，可从兼容 JSON 导入缺少关系记录的笔记的有效链接；升级后不再从缓存恢复链接。
 - `link_condition_prompt` 不会保存到笔记内容中，只影响本次新增（或 `process_memory`）的 LLM 建链判断；它是补充规则，不会改变候选笔记召回范围，也不会删除手工指定的链接。
 - `timestamp`、`last_accessed` 默认是创建对象时的本地时间字符串（`YYYYMMDDHHMM`，精确到分钟）。
 - `retrieval_count` 默认为 `0`，`evolution_history` 默认为 `[]`。当前实现不会在读取或检索时自动维护 `retrieval_count`、`last_accessed`，也不会自动记录演化历史。
@@ -78,11 +79,11 @@ result = merge_memory_libraries(
 )
 ```
 
-这是独立的同步 API，不需要创建 `AgenticMemorySystem`。原导入路径 `agentic_memory.merge` 仍可用。可通过 `llm_kwargs={"config_path": "./memory-llm.json"}` 指定模型配置，或用 `llm` 传入已初始化的 `LLMController`（优先于 `llm_kwargs`）。源库不会被修改，目标路径必须尚不存在。
+这是独立的同步 API，不需要创建 `AgenticMemorySystem`。原导入路径 `agentic_memory.merge` 仍可用。可通过 `llm_kwargs={"config_path": "./memory-llm.json"}` 指定模型配置，或用 `llm` 传入已初始化的 `LLMController`（优先于 `llm_kwargs`）。源库不会被修改，目标路径必须尚不存在；目标数据库写完后才会出现在该路径。`imported_legacy_links` 统计从旧 JSON 成功导入的链接，`skipped_orphan_links` 统计因目标不存在而跳过的源链接，`skipped_self_links` 统计跳过的源自链接，以及去重后两端相同的建链决策（每个决策计一次）。
 
 `link_condition_prompt` 默认为 `None`；空白字符串等同于不传。设置后，模型在判断关系类型的同时返回布尔值 `create_link`。只有关系为 `related` 或 `conflict` 且 `create_link` 为 `true` 时才会创建跨库双向链接。该提示词由模型判断，不是本地过滤器；结果中的 `related` 和 `conflict` 计数仍表示关系判定数，而非链接数。
 
-用 `dry_run=True` 生成决策 JSON，可用 `decisions_path` 指定文件路径（默认是 `<目标路径>.decisions.json`）。正式合并会复用已有文件中的匹配决策：`create_link: false` 会阻止建链，旧决策缺少 `create_link` 时仍按默认行为处理。要用新条件重新判断已有决策，请重新运行 `dry_run=True`。
+用 `dry_run=True` 生成决策 JSON，可用 `decisions_path` 指定文件路径（默认是 `<目标路径>.decisions.json`）。正式合并会核对源库指纹、库名、候选 ID 和对应的笔记对；审核时不要更改候选 ID 或笔记对。`create_link: false` 会阻止建链，旧决策缺少 `create_link` 时仍按默认行为处理。若候选范围或建链条件有变化，请重新运行 `dry_run=True`。
 
 ## 查询接口
 

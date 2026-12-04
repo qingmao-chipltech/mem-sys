@@ -118,8 +118,8 @@ uv run --locked python memory_example.py delete
 | `memory_search` | `query: string`，可选 `k: integer` | `memory.search(query, k=k)` | 返回结构化列表；无匹配时为 `[]`。默认 `k=5`，宿主应校验并限制最大值。 |
 | `memory_get` | `id: string` | `memory.read(note_id)` | 找不到返回 `None`；找到时显式选取 `id`、`content`、`context`、`keywords`、`tags` 等字段序列化。 |
 | `memory_update` | `id: string` 和允许修改的字段 | `memory.update(note_id, **patch)` | 找不到返回 `False`；不重新调用 LLM。宿主应拒绝未知字段，不依赖库静默忽略。 |
-| `memory_delete` | `id: string` | `memory.delete(note_id)` | 找不到返回 `False`；删除不会清理其他笔记的旧链接。 |
-| `memory_merge` | 两个源库和一个目标库的业务 ID，可选 `link_condition_prompt: string`、`dry_run: boolean` | `merge_memory_libraries(a_path, b_path, target_path, link_condition_prompt=..., dry_run=...)` | 根据 `dry_run` 返回可审核的决策或正式合并摘要。不修改源库；目标库必须尚不存在。 |
+| `memory_delete` | `id: string` | `memory.delete(note_id)` | 找不到返回 `False`；会清理关系表及同步缓存中的相关链接。 |
+| `memory_merge` | 两个源库和一个目标库的业务 ID，可选 `link_condition_prompt: string`、`dry_run: boolean` | `merge_memory_libraries(a_path, b_path, target_path, link_condition_prompt=..., dry_run=...)` | 根据 `dry_run` 返回可审核的决策或正式合并摘要。不修改源库；目标库必须尚不存在；正式结果包含 legacy、孤儿和自链接跳过统计。 |
 
 `search()` 的每条结果是包含 `id`、`content`、`context`、`keywords`、`tags`、`category`、`score` 的字典。`score` 是当前语料上的 BM25 排序分数，不是置信度。若要沿链接补充上下文，可改用 `search_agentic(query, k=...)`；它先返回直接命中，剩余名额补充一跳链接，链接结果以 `is_neighbor=True` 标记且**没有** `score`。详细字段和兼容文本接口见 [API 参考](api.md#查询接口)。
 

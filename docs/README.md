@@ -40,12 +40,14 @@ list --limit 10 --offset 0
 search "月度报表" -k 3
 show ID
 update ID --content "用户喜欢用 Pandas 生成月度报表" --tags "报表"
+update ID --links OTHER_ID
+update ID --links ""
 delete ID
 help merge
 exit
 ```
 
-用 `help update` 等命令查看参数；含空格的正文或检索词请加引号。`add` 和 `update` 均接受 `--keywords`、`--tags`、`--context` 和 `--category`；`add` 额外接受 `--link-condition`，用于覆盖本次新增的建链条件。启动参数 `--link-condition` 可设置整个会话的默认条件。列表字段用英文逗号分隔，`update ID --tags ""` 可以清空标签。删除时需输入 `y` 或 `yes` 确认，直接回车会取消。用 `search --agentic "月度报表"` 可以用已保存的关联笔记补充 BM25 结果。
+用 `help update` 等命令查看参数；含空格的正文或检索词请加引号。`add` 和 `update` 均接受 `--keywords`、`--tags`、`--context`、`--category` 和 `--links`；`add` 额外接受 `--link-condition`，用于覆盖本次新增的建链条件。列表字段用英文逗号分隔。`update` 不带 `--links` 时保留原出链；带 `--links` 时替换全部出链，部分无效时记录警告并保留有效目标，全部无效时拒绝本次更新，只有 `--links ""` 才显式清空。删除时需输入 `y` 或 `yes` 确认。用 `search --agentic "月度报表"` 可以沿已有链接补充 BM25 结果。
 
 在交互终端中，按 ↑ 调出较早的命令，按 ↓ 返回较新的命令；可编辑后再按回车执行。历史只保留在本次会话的内存中，不会写入磁盘。新增时，新笔记及匹配的历史笔记可能发送给所配置的 LLM 后端。
 
@@ -89,7 +91,7 @@ memory.close()  # 也可使用 with AgenticMemorySystem(...) as memory:
 
 构造实例时会验证所选 LLM 后端。若数据库为空且首条笔记提供了完整元数据，这次新增不会额外请求模型。若省略元数据，例如 `memory.add_note("用户喜欢用 Pandas 生成汇总表。")`，系统会调用 LLM 补全。即使填写完整，新增笔记只要命中历史笔记，也仍可能因演化而调用 LLM。
 
-`link_condition_prompt` 是传给记忆演化模型的额外建链规则。它只约束是否执行 `strengthen`，不改变候选召回范围，也不影响手工传入的 `links`。构造函数中的默认规则可被单次 `add_note` 参数覆盖；未设置时使用系统原有的通用关系判断。
+`link_condition_prompt` 是传给记忆演化模型的额外建链规则。它只约束是否执行 `strengthen`，不改变候选召回范围，也不影响手工传入的 `links`。构造函数中的默认规则可被单次 `add_note` 参数覆盖；未设置时使用系统原有的通用关系判断。`memory_links` 是链接主表，`memories.links` 是同步缓存；非法目标会被忽略并写入 warning。
 
 配置好真实后端后，可按 [LLM 配置说明](../config/README.md#验证真实-llm) 验证首条笔记的元数据提取。
 
@@ -97,13 +99,14 @@ memory.close()  # 也可使用 with AgenticMemorySystem(...) as memory:
 
 合并将两个源库写入一个新数据库，不修改源库。`--link-condition` 让模型只在满足指定条件时为 `related` 或 `conflict` 的跨库候选对新建双向链接；它不改变候选召回、去重、冲突改写或源库已有链接。
 
-在 `memory>` 提示符下，可用 `help merge` 查看参数。合并沿用当前会话的 LLM 配置，不会切换当前打开的数据库：
+在 `memory>` 提示符下，可用 `help merge` 查看参数，也可用 `help add` / `help update` 查看 `--links`。合并沿用当前会话的 LLM 配置，不会切换当前打开的数据库：
 
 ```text
 merge a.db b.db --output merged.db --link-condition "仅当两条记忆属于同一项目时才建立链接。"
 ```
 
 省略 `--link-condition` 时继承启动会话时设置的默认规则；用 `--link-condition ""` 可对本次合并禁用该规则。若没有设置默认规则，则按原有方式建链。
+合并输出会报告 `imported_legacy_links`、`skipped_orphan_links` 和 `skipped_self_links`。合并产生的 `related` / `conflict` 链接为双向关系；普通 `--links` 和 API links 保持单向。
 
 也可以不进入交互会话，直接运行：
 

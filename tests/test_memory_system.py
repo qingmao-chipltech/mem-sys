@@ -53,7 +53,8 @@ class TestAgenticMemorySystem(unittest.TestCase):
         self.assertEqual(memory.content, content)
         self.assertEqual(memory.tags, tags)
         self.assertEqual(memory.keywords, keywords)
-        self.assertEqual([link["target_id"] for link in memory.links], links)
+        # Invalid targets are dropped and logged; memory_links is authoritative.
+        self.assertEqual(memory.links, [])
         self.assertEqual(memory.context, context)
         self.assertEqual(memory.category, category)
         self.assertEqual(memory.timestamp, timestamp)

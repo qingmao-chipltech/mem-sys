@@ -4,16 +4,21 @@ The merge deliberately writes a new database.  Source databases are only read.
 """
 import hashlib
 import json
+import logging
+import math
 import os
 import sqlite3
-import tempfile
 import uuid
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .llm_controller import LLMController
+from .link_storage import LINK_SCHEMA_VERSION, parse_legacy_links
 from .retrievers import BM25Retriever
+
+logger = logging.getLogger(__name__)
 
 
 RELATIONS = {"duplicate", "related", "conflict", "none"}
@@ -32,22 +37,75 @@ def _fingerprint(path: str) -> str:
 
 
 def _rows(path: str) -> List[Dict[str, Any]]:
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
         db.row_factory = sqlite3.Row
+        has_link_table = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_links'"
+        ).fetchone() is not None
+        authoritative = (db.execute("PRAGMA user_version").fetchone()[0] >= LINK_SCHEMA_VERSION
+                         or bool(db.execute("PRAGMA foreign_key_list(memory_links)").fetchall()))
+        table_links = {}
+        if has_link_table:
+            for link in db.execute(
+                    "SELECT source_id, target_id, relation, confidence, reason, "
+                    "created_by, created_at, model FROM memory_links"):
+                table_links.setdefault(link[0], []).append({
+                    "target_id": link[1], "relation": link[2], "confidence": link[3],
+                    "reason": link[4], "created_by": link[5], "created_at": link[6],
+                    "model": link[7]})
         rows = []
         for row in db.execute("SELECT * FROM memories ORDER BY rowid"):
             item = dict(row)
-            for key in ("keywords", "links", "evolution_history", "tags"):
+            for key in ("keywords", "evolution_history", "tags"):
                 item[key] = json.loads(item.get(key) or "[]")
-            return_links = []
-            for link in item["links"]:
-                return_links.append(link if isinstance(link, dict) else {
-                    "target_id": link, "relation": "related", "confidence": 1.0,
-                    "created_by": "original", "reason": None,
-                })
-            item["links"] = return_links
+            item["links_from_legacy"] = not authoritative and item["id"] not in table_links
+            item["links"] = (list(parse_legacy_links(item.get("links"), item["id"]))
+                             if item["links_from_legacy"] else table_links.get(item["id"], []))
             rows.append(item)
         return rows
+
+
+def _validate_saved_decisions(saved, all_items, names):
+    if not isinstance(saved, dict) or type(saved.get("version")) is not int or saved["version"] != 1:
+        raise ValueError("invalid merge decision file")
+    if saved.get("libraries") != names:
+        raise ValueError("decision file does not match library names")
+    if not isinstance(saved.get("decisions"), list):
+        raise ValueError("invalid merge decisions")
+    libraries_by_key = {item["source_key"]: item["source_library"] for item in all_items}
+    seen = set()
+    for decision in saved.get("decisions", []):
+        if not isinstance(decision, dict):
+            raise ValueError("invalid merge decision")
+        pair = decision.get("pair")
+        if (not isinstance(pair, list) or len(pair) != 2
+                or not all(isinstance(key, str) and key in libraries_by_key for key in pair)
+                or libraries_by_key[pair[0]] == libraries_by_key[pair[1]]):
+            raise ValueError("invalid merge decision pair")
+        candidate_id = decision.get("candidate_id")
+        if not isinstance(candidate_id, str) or candidate_id in seen:
+            raise ValueError("invalid or duplicate merge candidate")
+        expected_id = _candidate_id(pair)
+        if candidate_id != expected_id:
+            raise ValueError("merge candidate does not match pair")
+        seen.add(candidate_id)
+        if not isinstance(decision.get("relation"), str) or decision["relation"] not in RELATIONS:
+            raise ValueError("invalid merge decision relation")
+        try:
+            if not math.isfinite(float(decision.get("confidence", 0))):
+                raise ValueError
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("invalid merge decision confidence") from exc
+        for key in ("reason", "decision_source"):
+            if key in decision and not isinstance(decision[key], str):
+                raise ValueError(f"invalid merge decision {key}")
+        if "create_link" in decision and not isinstance(decision["create_link"], bool):
+            raise ValueError("invalid merge decision create_link")
+
+
+def _candidate_id(pair):
+    return hashlib.sha256("|".join(sorted(pair)).encode()).hexdigest()
 
 
 def _metadata(item):
@@ -156,6 +214,9 @@ def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
                     and os.path.samefile(decision_file, db_path))):
             raise ValueError("decision file must be separate from source and target databases")
     names = list(library_names)
+    if (len(names) != 2 or not all(isinstance(name, str) and name and ":" not in name for name in names)
+            or names[0] == names[1]):
+        raise ValueError("library_names must contain two distinct nonempty strings without colons")
     fingerprint = [_fingerprint(path) for path in paths]
     all_items = []
     for name, path in zip(names, paths):
@@ -170,32 +231,43 @@ def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
     if decision_file and os.path.exists(decision_file) and not dry_run:
         with open(decision_file, encoding="utf-8") as stream:
             saved = json.load(stream)
+        if not isinstance(saved, dict):
+            raise ValueError("invalid merge decision file")
         if saved.get("fingerprints") != fingerprint or saved.get("version") != 1:
             raise ValueError("decision file does not match source databases")
+        _validate_saved_decisions(saved, all_items, names)
 
     # A reviewed decision file skips classification, but final merge still needs
     # the LLM for canonical duplicate generation and conflict rewriting.
-    controller = llm or _load_controller(llm_kwargs or {})
     indexes = {name: BM25Retriever() for name in names}
     for item in all_items:
         indexes[item["source_library"]].add_document(
             item["content"], _metadata(item), item["source_key"])
     candidates = []
+    seen_pairs = set()
+    by_key = {x["source_key"]: x for x in all_items}
     for item in all_items:
         other = names[1] if item["source_library"] == names[0] else names[0]
         query = " ".join([item["content"], *(item.get("keywords") or []),
                            *(item.get("tags") or [])])
         hits = indexes[other].search(query, top_k)
         for hit in hits:
-            right = next(x for x in all_items if x["source_key"] == hit["id"])
-            pair = tuple(sorted((item["source_key"], right["source_key"])))
-            if pair not in {tuple(x["pair"]) for x in candidates}:
-                candidates.append({"candidate_id": hashlib.sha256("|".join(pair).encode()).hexdigest(),
+            pair = tuple(sorted((item["source_key"], hit["id"])))
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                candidates.append({"candidate_id": _candidate_id(pair),
                                    "pair": list(pair), "score": hit["score"]})
 
     decisions = []
     saved_by_id = {x["candidate_id"]: x for x in (saved or {}).get("decisions", [])}
-    by_key = {x["source_key"]: x for x in all_items}
+    candidate_pairs = {c["candidate_id"]: c["pair"] for c in candidates}
+    if len(candidate_pairs) != len(candidates):
+        raise ValueError("ambiguous merge candidate IDs")
+    if saved_by_id.keys() - candidate_pairs.keys():
+        raise ValueError("decision file contains candidates not found in this merge")
+    if any(old["pair"] != candidate_pairs[key] for key, old in saved_by_id.items()):
+        raise ValueError("merge decision pair does not match candidate")
+    controller = llm or _load_controller(llm_kwargs or {})
     for candidate in candidates:
         old = saved_by_id.get(candidate["candidate_id"])
         if old:
@@ -216,7 +288,7 @@ def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
         if decision.get("relation") not in RELATIONS:
             decision["relation"] = "none"
             decision["status"] = "pending"
-        decisions.append({**candidate, **decision})
+        decisions.append({**decision, **candidate})
 
     document = {"version": 1, "fingerprints": fingerprint, "libraries": names,
                 "decisions": decisions, "generated_at": _now()}
@@ -285,33 +357,41 @@ def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
                 continue
             try:
                 rewritten = _rewrite_conflict(controller, left, right, [])
-                for item, key in ((rewritten["memory_a"], left["source_key"]),
-                                  (rewritten["memory_b"], right["source_key"])):
+                # Validate both patches before applying either one.
+                patches = [{field: rewritten[name][field]
+                            for field in ("content", "context", "keywords", "tags")}
+                           for name in ("memory_a", "memory_b")]
+                for patch, key in zip(patches, decision["pair"]):
                     target_item = next(x for x in output if x["id"] == final_id[key])
-                    category = target_item.get("category", "")
-                    target_item.update(item)
-                    target_item["category"] = category
+                    target_item.update(patch)
                     target_item["_rewrite"] = {"status": "complete", "reason": rewritten["summary"]}
             except Exception as exc:
                 for key in decision["pair"]:
                     next(x for x in output if x["id"] == final_id[key])["_rewrite"] = {
                         "status": "pending", "reason": str(exc)}
-    return _write_output(target, output, all_items, decisions, final_id, groups, document)
+    return _write_output(target, output, all_items, decisions, final_id, document)
 
 
-def _write_output(target, output, all_items, decisions, final_id, groups, document):
+def _write_output(target, output, all_items, decisions, final_id, document):
     # Schema is intentionally self-contained so merging does not instantiate an LLM-backed system.
     os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
     temp = target + ".tmp-" + uuid.uuid4().hex
-    with sqlite3.connect(temp) as db:
+    skipped_orphan_links = 0
+    skipped_self_links = 0
+    imported_legacy_links = 0
+    with _output_database(temp, target) as db:
+        db.execute("PRAGMA foreign_keys = ON")
         db.executescript("""
         CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, keywords TEXT NOT NULL,
           links TEXT NOT NULL, retrieval_count INTEGER, timestamp TEXT, last_accessed TEXT,
           context TEXT, evolution_history TEXT NOT NULL, category TEXT, tags TEXT NOT NULL,
           source_library TEXT, source_memory_id TEXT, merge_batch_id TEXT);
-        CREATE TABLE memory_links (source_id TEXT NOT NULL, target_id TEXT NOT NULL, relation TEXT NOT NULL,
-          confidence REAL NOT NULL, reason TEXT, created_by TEXT NOT NULL, created_at TEXT NOT NULL, model TEXT,
-          PRIMARY KEY(source_id,target_id,relation));
+        CREATE TABLE memory_links (source_id TEXT NOT NULL, target_id TEXT NOT NULL,
+          relation TEXT NOT NULL CHECK (relation IN ('related', 'conflict')),
+           confidence REAL NOT NULL, reason TEXT, created_by TEXT NOT NULL, created_at TEXT NOT NULL, model TEXT,
+          PRIMARY KEY(source_id,target_id,relation), CHECK (source_id != target_id),
+          FOREIGN KEY(source_id) REFERENCES memories(id) ON DELETE CASCADE,
+          FOREIGN KEY(target_id) REFERENCES memories(id) ON DELETE CASCADE);
         CREATE TABLE memory_revisions (id TEXT PRIMARY KEY, memory_id TEXT NOT NULL, revision_type TEXT NOT NULL,
           previous_content TEXT NOT NULL, new_content TEXT NOT NULL, previous_context TEXT, new_context TEXT,
           reason TEXT, model TEXT, created_at TEXT NOT NULL);
@@ -323,11 +403,6 @@ def _write_output(target, output, all_items, decisions, final_id, groups, docume
           decision_json TEXT NOT NULL, created_at TEXT NOT NULL);
         """)
         by_key = {x["source_key"]: x for x in all_items}
-        root_for = {}
-        for group in groups.values():
-            for key in group:
-                root_for[key] = group[0]
-        root_to_id = {group[0]: output_i["id"] for group, output_i in zip(groups.values(), output)}
         for item in output:
             # Keep the column list explicit: merged databases have the three
             # provenance columns in addition to the original memory schema.
@@ -351,18 +426,23 @@ def _write_output(target, output, all_items, decisions, final_id, groups, docume
             source_id = final_id[source["source_key"]]
             for link in source.get("links") or []:
                 target_key = f"{source['source_library']}:{link.get('target_id')}"
-                if target_key not in source_by_key:
+                if not isinstance(link.get("target_id"), str) or target_key not in source_by_key:
+                    skipped_orphan_links += 1
+                    logger.warning("Skipping orphan source link %s -> %s", source["source_key"], target_key)
                     continue
                 target_id = final_id[target_key]
                 if source_id == target_id:
+                    skipped_self_links += 1
                     continue
                 relation = link.get("relation", "related")
                 if relation not in ("related", "conflict"):
                     relation = "related"
-                db.execute("INSERT OR IGNORE INTO memory_links VALUES (?,?,?,?,?,?,?,?)",
+                inserted = db.execute("INSERT OR IGNORE INTO memory_links VALUES (?,?,?,?,?,?,?,?)",
                            (source_id, target_id, relation, float(link.get("confidence", 1.0)),
-                            link.get("reason"), link.get("created_by", "original"),
-                            link.get("created_at", _now()), link.get("model")))
+                            link.get("reason"), link.get("created_by") or "original",
+                            link.get("created_at") or _now(), link.get("model"))).rowcount
+                if source.get("links_from_legacy"):
+                    imported_legacy_links += inserted
         for decision in decisions:
             db.execute("INSERT INTO merge_decisions VALUES (?,?,?,?,?,?,?,?,?)",
                        (str(uuid.uuid4()), decision["candidate_id"], decision["pair"][0], decision["pair"][1],
@@ -371,6 +451,9 @@ def _write_output(target, output, all_items, decisions, final_id, groups, docume
             if (decision["relation"] in ("related", "conflict")
                     and decision.get("create_link", True) is True):
                 a, b = (final_id[x] for x in decision["pair"])
+                if a == b:
+                    skipped_self_links += 1
+                    continue
                 for source, target_id in ((a, b), (b, a)):
                     db.execute("INSERT OR REPLACE INTO memory_links VALUES (?,?,?,?,?,?,?,?)",
                                (source, target_id, decision["relation"], float(decision.get("confidence", 0)),
@@ -382,18 +465,43 @@ def _write_output(target, output, all_items, decisions, final_id, groups, docume
                 db.execute("INSERT INTO duplicate_records VALUES (?,?,?,?,?,?,?)",
                            (str(uuid.uuid4()), kept, removed["source_library"], removed["source_memory_id"],
                             float(decision.get("confidence", 0)), decision.get("reason"), _now()))
+        # Keep the legacy JSON cache synchronized with the authoritative relation table.
+        for item in output:
+            links = []
+            for row in db.execute(
+                    "SELECT target_id, relation, confidence, reason, created_by, created_at, model "
+                    "FROM memory_links WHERE source_id = ? ORDER BY rowid", (item["id"],)):
+                links.append({"target_id": row[0], "relation": row[1], "confidence": row[2],
+                              "reason": row[3], "created_by": row[4], "created_at": row[5],
+                              "model": row[6]})
+            db.execute("UPDATE memories SET links = ? WHERE id = ?",
+                       (json.dumps(links, ensure_ascii=False), item["id"]))
         for item in output:
             rewrite = item.get("_rewrite")
             if rewrite and rewrite.get("status") == "complete":
                 original = next((x for x in all_items if x["source_key"] in item["source_keys"]), item)
                 db.execute("INSERT INTO memory_revisions VALUES (?,?,?,?,?,?,?,?,?,?)",
                            (str(uuid.uuid4()), item["id"], "merge_rewrite",
-                            original.get("content", ""), item["content"], original.get("context"),
-                            item.get("context"), rewrite.get("reason"), None, _now()))
-        db.commit()
-    os.replace(temp, target)
+                             original.get("content", ""), item["content"], original.get("context"),
+                             item.get("context"), rewrite.get("reason"), None, _now()))
+        db.execute(f"PRAGMA user_version = {LINK_SCHEMA_VERSION}")
     return {"target": target, "notes": len(output), "decisions": len(decisions),
             "duplicate": sum(d["relation"] == "duplicate" for d in decisions),
             "related": sum(d["relation"] == "related" for d in decisions),
             "conflict": sum(d["relation"] == "conflict" for d in decisions),
-            "decision_file": document}
+            "decision_file": document, "imported_legacy_links": imported_legacy_links,
+            "skipped_orphan_links": skipped_orphan_links, "skipped_self_links": skipped_self_links}
+
+
+@contextmanager
+def _output_database(temp, target):
+    try:
+        with closing(sqlite3.connect(temp)) as db, db:
+            yield db
+        # Publish atomically after the temporary database is fully committed.
+        os.replace(temp, target)
+    finally:
+        try:
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass

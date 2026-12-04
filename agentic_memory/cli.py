@@ -43,6 +43,13 @@ def _csv(value):
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+def _link_ids(value):
+    ids = _csv(value)
+    if not ids and value != "":
+        raise argparse.ArgumentTypeError('请输入目标 ID；只有 --links "" 表示清空')
+    return ids
+
+
 def _merge_options(parser, *, output_required=False):
     parser.add_argument("--output", required=output_required, help="融合目标数据库路径")
     parser.add_argument("--dry-run", action="store_true", help="只生成可编辑融合决策")
@@ -65,6 +72,9 @@ def _command_parser():
         command.add_argument("--keywords", type=_csv, help="关键词，以英文逗号分隔")
         command.add_argument("--context", help="上下文")
         command.add_argument("--category", help="手动设置分类（新增时不填则留空）")
+    add.add_argument("--links", type=_link_ids, help="单向链接的目标 ID，以英文逗号分隔；忽略无效 ID")
+    update.add_argument("--links", type=_link_ids,
+                        help='替换全部出链，以英文逗号分隔；全无效则拒绝更新，用 --links "" 清空')
 
     listing = commands.add_parser("list", help="按写入顺序从新到旧列出记忆")
     listing.add_argument("--limit", type=_positive, default=20, help="每页条数（默认 20）")

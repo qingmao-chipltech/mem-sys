@@ -4,6 +4,7 @@ import warnings
 from datetime import datetime
 from .llm_controller import LLMController
 from .retrievers import BM25Retriever
+from .link_storage import LINK_SCHEMA_VERSION, parse_legacy_links
 import json
 import logging
 import os
@@ -128,9 +129,25 @@ class AgenticMemorySystem:
         self.link_condition_prompt = link_condition_prompt.strip() if link_condition_prompt else ""
 
         self._db = sqlite3.connect(self.db_path)
+        self._db.execute("PRAGMA busy_timeout = 5000")
+        self._db.execute("PRAGMA foreign_keys = ON")
         self._db.row_factory = sqlite3.Row
         try:
             with self._db:
+                self._db.execute("BEGIN IMMEDIATE")
+                version = self._db.execute("PRAGMA user_version").fetchone()[0]
+                # Recover the interrupted rename/recreate used by the previous migration.
+                if self._db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                                    "AND name = 'memory_links_old'").fetchone():
+                    if self._db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                                        "AND name = 'memory_links'").fetchone():
+                        if self._db.execute("SELECT 1 FROM memory_links LIMIT 1").fetchone():
+                            raise sqlite3.DatabaseError("Both memory_links and memory_links_old contain "
+                                                        "potential link data; resolve before migration")
+                        self._db.execute("DROP TABLE memory_links")
+                    self._db.execute("ALTER TABLE memory_links_old RENAME TO memory_links")
+                import_legacy = (version < LINK_SCHEMA_VERSION and not
+                                 self._db.execute("PRAGMA foreign_key_list(memory_links)").fetchall())
                 self._db.execute("""
                     CREATE TABLE IF NOT EXISTS memories (
                         id TEXT NOT NULL PRIMARY KEY,
@@ -156,7 +173,9 @@ class AgenticMemorySystem:
                         created_by TEXT NOT NULL,
                         created_at TEXT NOT NULL,
                         model TEXT,
-                        PRIMARY KEY (source_id, target_id, relation)
+                        PRIMARY KEY (source_id, target_id, relation), CHECK (source_id != target_id),
+                        FOREIGN KEY(source_id) REFERENCES memories(id) ON DELETE CASCADE,
+                        FOREIGN KEY(target_id) REFERENCES memories(id) ON DELETE CASCADE
                     )
                 """)
                 self._db.execute("""
@@ -167,14 +186,14 @@ class AgenticMemorySystem:
                         new_context TEXT, reason TEXT, model TEXT, created_at TEXT NOT NULL
                     )
                 """)
-                for column, definition in (("source_library", "TEXT"),
-                                           ("source_memory_id", "TEXT"),
-                                           ("merge_batch_id", "TEXT")):
-                    try:
-                        self._db.execute(f"ALTER TABLE memories ADD COLUMN {column} {definition}")
-                    except sqlite3.OperationalError as exc:
-                        if "duplicate column" not in str(exc).lower():
-                            raise
+                columns = {row[1] for row in self._db.execute("PRAGMA table_info(memories)")}
+                for column in ("source_library", "source_memory_id", "merge_batch_id"):
+                    if column not in columns:
+                        self._db.execute(f"ALTER TABLE memories ADD COLUMN {column} TEXT")
+                self._ensure_link_constraints()
+                self._repair_link_storage(import_legacy=import_legacy)
+                if version < LINK_SCHEMA_VERSION:
+                    self._db.execute(f"PRAGMA user_version = {LINK_SCHEMA_VERSION}")
             self.consolidate_memories()
         except BaseException:
             self.close()
@@ -218,15 +237,9 @@ class AgenticMemorySystem:
     def _note_from_row(row: sqlite3.Row) -> MemoryNote:
         """Deserialize a database row into the public note object."""
         fields = dict(row)
-        for key in ("keywords", "links", "evolution_history", "tags"):
+        for key in ("keywords", "evolution_history", "tags"):
             fields[key] = json.loads(fields[key])
-        fields["links"] = [
-            link if isinstance(link, dict) else {
-                "target_id": link, "relation": "related", "confidence": 1.0,
-                "created_by": "legacy", "reason": None,
-            }
-            for link in fields["links"]
-        ]
+        fields["links"] = []
         # Defaults apply when creating a note, not when restoring stored fields.
         note = MemoryNote.__new__(MemoryNote)
         vars(note).update(fields)
@@ -263,8 +276,104 @@ class AgenticMemorySystem:
         """, (note.id, note.content, json.dumps(note.keywords, ensure_ascii=False),
                json.dumps(links, ensure_ascii=False), note.retrieval_count,
               note.timestamp, note.last_accessed, note.context,
-              json.dumps(note.evolution_history, ensure_ascii=False), note.category,
-              json.dumps(note.tags, ensure_ascii=False)))
+            json.dumps(note.evolution_history, ensure_ascii=False), note.category,
+            json.dumps(note.tags, ensure_ascii=False)))
+
+    @staticmethod
+    def _link_object(row):
+        return {"target_id": row[0], "relation": row[1], "confidence": row[2],
+                "reason": row[3], "created_by": row[4], "created_at": row[5],
+                "model": row[6]}
+
+    def _links_for(self, source_id):
+        rows = self._db.execute(
+            "SELECT target_id, relation, confidence, reason, created_by, created_at, model "
+            "FROM memory_links WHERE source_id = ? ORDER BY rowid", (source_id,)).fetchall()
+        return [self._link_object(row) for row in rows]
+
+    def _sync_link_cache(self, source_ids=None):
+        """Make the legacy JSON cache exactly reflect memory_links."""
+        if source_ids is None:
+            source_ids = [row[0] for row in self._db.execute("SELECT id FROM memories").fetchall()]
+        for source_id in source_ids:
+            links_json = json.dumps(self._links_for(source_id), ensure_ascii=False)
+            current = self._db.execute("SELECT links FROM memories WHERE id = ?",
+                                       (source_id,)).fetchone()
+            if current is not None and current[0] != links_json:
+                self._db.execute("UPDATE memories SET links = ? WHERE id = ?",
+                                 (links_json, source_id))
+
+    def _repair_link_storage(self, *, import_legacy=True):
+        """Import legacy JSON links, remove invalid relations, and rebuild the cache."""
+        orphan_count = 0
+        if import_legacy:
+            memory_ids = {row[0] for row in self._db.execute("SELECT id FROM memories")}
+            sources_with_rows = {row[0] for row in self._db.execute(
+                "SELECT DISTINCT source_id FROM memory_links")}
+            legacy_rows = self._db.execute("SELECT id, links FROM memories").fetchall()
+            for row in legacy_rows:
+                source_id, raw_links = row
+                if source_id in sources_with_rows:
+                    continue
+                for link in parse_legacy_links(raw_links, source_id):
+                    target_id = link.get("target_id")
+                    if (not isinstance(target_id, str) or target_id not in memory_ids
+                            or target_id == source_id):
+                        orphan_count += 1
+                        continue
+                    relation = link.get("relation", "related")
+                    if relation not in ("related", "conflict"):
+                        relation = "related"
+                    self._db.execute(
+                        "INSERT OR IGNORE INTO memory_links "
+                        "(source_id,target_id,relation,confidence,reason,created_by,created_at,model) "
+                        "VALUES (?,?,?,?,?,?,?,?)",
+                        (source_id, target_id, relation, float(link.get("confidence", 1.0)),
+                         link.get("reason"), link.get("created_by") or "legacy",
+                         link.get("created_at") or datetime.now().strftime("%Y%m%d%H%M%S"),
+                         link.get("model")))
+        # Remove relation-table orphans left by older versions or external writers.
+        orphan_count += self._db.execute(
+            "DELETE FROM memory_links WHERE source_id NOT IN (SELECT id FROM memories) "
+            "OR target_id NOT IN (SELECT id FROM memories) OR source_id = target_id").rowcount
+        self._sync_link_cache()
+        if orphan_count:
+            logger.warning("Removed %d orphan memory links while opening %s", orphan_count, self.db_path)
+
+    def _ensure_link_constraints(self):
+        """Migrate memory_links to a foreign-key protected table."""
+        table_sql = self._db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_links'"
+        ).fetchone()[0]
+        if table_sql and "FOREIGN KEY" in table_sql.upper() and "CHECK (SOURCE_ID != TARGET_ID)" in table_sql.upper():
+            return
+        self._db.execute("ALTER TABLE memory_links RENAME TO memory_links_old")
+        self._db.execute("""
+            CREATE TABLE memory_links (
+                source_id TEXT NOT NULL, target_id TEXT NOT NULL,
+                relation TEXT NOT NULL CHECK (relation IN ('related', 'conflict')),
+                confidence REAL NOT NULL, reason TEXT, created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL, model TEXT,
+                PRIMARY KEY (source_id, target_id, relation), CHECK (source_id != target_id),
+                FOREIGN KEY(source_id) REFERENCES memories(id) ON DELETE CASCADE,
+                FOREIGN KEY(target_id) REFERENCES memories(id) ON DELETE CASCADE
+            )
+        """)
+        copied = self._db.execute("""
+            INSERT OR IGNORE INTO memory_links
+            (source_id, target_id, relation, confidence, reason, created_by, created_at, model)
+            SELECT source_id, target_id, relation, confidence, reason, created_by, created_at, model
+            FROM memory_links_old
+            WHERE source_id IN (SELECT id FROM memories)
+              AND target_id IN (SELECT id FROM memories)
+              AND source_id != target_id
+              AND relation IN ('related', 'conflict')
+        """).rowcount
+        old_count = self._db.execute("SELECT count(*) FROM memory_links_old").fetchone()[0]
+        if old_count > copied:
+            logger.warning("Discarded %d invalid memory links during migration of %s",
+                           old_count - copied, self.db_path)
+        self._db.execute("DROP TABLE memory_links_old")
 
     def close(self) -> None:
         """Close the SQLite connection."""
@@ -358,24 +467,48 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
                 self.consolidate_memories()
         return note.id
     
-    def _store_notes(self, notes: List[MemoryNote]) -> None:
+    def _store_notes(self, notes: List[MemoryNote], *, require_valid_links=False) -> None:
         with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            valid_ids = {row[0] for row in self._db.execute("SELECT id FROM memories")}
+            valid_ids.update(note.id for note in notes)
+            synced_ids = []
+            normalized = []
             for note in notes:
-                self._save_note(note)
-                self._db.execute("DELETE FROM memory_links WHERE source_id = ?", (note.id,))
-                now = datetime.now().strftime("%Y%m%d%H%M%S")
+                filtered_links = []
                 for link in note.links or []:
                     link = link if isinstance(link, dict) else {"target_id": link}
-                    if link.get("relation", "related") not in ("related", "conflict"):
+                    target_id = link.get("target_id")
+                    if (not isinstance(target_id, str) or target_id not in valid_ids
+                            or target_id == note.id):
+                        logger.warning("Dropping invalid link from %s to %r", note.id, target_id)
                         continue
+                    if link.get("relation", "related") not in ("related", "conflict"):
+                        logger.warning("Dropping unsupported link relation from %s to %s", note.id, target_id)
+                        continue
+                    filtered_links.append(link)
+                if require_valid_links and note.links and not filtered_links:
+                    raise ValueError("links contains no valid outgoing links; use an empty list to clear links")
+                note.links = filtered_links
+                normalized.append((note, filtered_links))
+            # Save all note rows before inserting links so forward references in
+            # the same batch satisfy the foreign-key constraints.
+            for note, _ in normalized:
+                self._save_note(note)
+            for note, filtered_links in normalized:
+                self._db.execute("DELETE FROM memory_links WHERE source_id = ?", (note.id,))
+                now = datetime.now().strftime("%Y%m%d%H%M%S")
+                for link in filtered_links:
                     self._db.execute(
                         "INSERT OR REPLACE INTO memory_links "
                         "(source_id,target_id,relation,confidence,reason,created_by,created_at,model) "
                         "VALUES (?,?,?,?,?,?,?,?)",
                         (note.id, link["target_id"], link.get("relation", "related"),
-                         float(link.get("confidence", 1.0)), link.get("reason"),
-                         link.get("created_by", "original"), link.get("created_at", now),
-                         link.get("model")))
+                          float(link.get("confidence", 1.0)), link.get("reason"),
+                          link.get("created_by", "original"), link.get("created_at", now),
+                          link.get("model")))
+                synced_ids.append(note.id)
+            self._sync_link_cache(synced_ids)
         for note in notes:
             self._index_note(self.retriever, note)
 
@@ -416,15 +549,8 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
         memory_str = ""
         for memory, _ in self._search_notes(query, k):
             memory_str += self._format_memory(memory)
-            link_rows = self._db.execute(
-                "SELECT target_id FROM memory_links WHERE source_id = ?",
-                (memory.id,)).fetchall()
-            link_ids = [row[0] for row in link_rows]
-            if not link_ids:
-                link_ids = [link.get("target_id", link) if isinstance(link, dict) else link
-                            for link in (memory.links or [])]
-            neighbors = [neighbor for link_id in link_ids
-                         if (neighbor := self.read(link_id)) is not None]
+            neighbors = [neighbor for link in memory.links
+                         if (neighbor := self.read(link["target_id"])) is not None]
             for neighbor in neighbors[:k]:
                 memory_str += self._format_memory(neighbor)
         return memory_str
@@ -445,7 +571,11 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
             MemoryNote if found, None otherwise
         """
         row = self._db.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
-        return self._note_from_row(row) if row is not None else None
+        if row is None:
+            return None
+        note = self._note_from_row(row)
+        note.links = self._links_for(memory_id)
+        return note
 
     def list_notes(self, limit: int = 20, offset: int = 0) -> List[MemoryNote]:
         """Return detached notes, newest insertion first, with pagination."""
@@ -453,7 +583,10 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
             raise ValueError("limit must be positive and offset must be nonnegative")
         rows = self._db.execute(
             "SELECT * FROM memories ORDER BY rowid DESC LIMIT ? OFFSET ?", (limit, offset))
-        return [self._note_from_row(row) for row in rows]
+        notes = [self._note_from_row(row) for row in rows]
+        for note in notes:
+            note.links = self._links_for(note.id)
+        return notes
     
     def update(self, memory_id: str, **kwargs) -> bool:
         """Update a memory note.
@@ -468,12 +601,15 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
         note = self.read(memory_id)
         if note is None:
             return False
+        if "links" in kwargs and not isinstance(kwargs["links"], (list, tuple)):
+            raise ValueError("links must be a list or tuple; use an empty list to clear links")
+
         
         # Update fields
         for key, value in kwargs.items():
             if key != "id" and hasattr(note, key):
                 setattr(note, key, value)
-        self._store_notes([note])
+        self._store_notes([note], require_valid_links="links" in kwargs)
         
         return True
     
@@ -487,11 +623,13 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
             bool: True if memory was deleted, False if not found
         """
         with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            affected_sources = [row[0] for row in self._db.execute(
+                "SELECT DISTINCT source_id FROM memory_links WHERE target_id = ?", (memory_id,))]
             deleted = self._db.execute(
                 "DELETE FROM memories WHERE id = ?", (memory_id,)).rowcount > 0
             if deleted:
-                self._db.execute("DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
-                                 (memory_id, memory_id))
+                self._sync_link_cache(affected_sources)
         if deleted:
             self.retriever.delete_document(memory_id)
         return deleted
@@ -537,18 +675,11 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
                         for memory, score in hits]
             seen_ids = {memory.id for memory, _ in hits}
             for memory, _ in hits:
-                link_rows = self._db.execute(
-                    "SELECT target_id FROM memory_links WHERE source_id = ?",
-                    (memory.id,)).fetchall()
-                link_ids = [row[0] for row in link_rows]
-                if not link_ids:
-                    link_ids = [link.get("target_id", link) if isinstance(link, dict) else link
-                                for link in (memory.links or [])]
-                for link_id in link_ids:
+                for link in memory.links:
                     if len(memories) >= k:
                         return memories
-                    neighbor = self.read(link_id)
-                    if neighbor is not None and link_id not in seen_ids:
+                    link_id = link["target_id"]
+                    if link_id not in seen_ids and (neighbor := self.read(link_id)) is not None:
                         memories.append(dict(self._result_fields(neighbor), timestamp=neighbor.timestamp,
                                              is_neighbor=True))
                         seen_ids.add(link_id)
