@@ -14,6 +14,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .library_settings import (
+    ensure_library_settings, normalize_background, with_library_background, write_background,
+)
 from .llm_controller import LLMController
 from .link_storage import LINK_SCHEMA_VERSION, parse_legacy_links
 from .retrievers import BM25Retriever
@@ -66,9 +69,15 @@ def _rows(path: str) -> List[Dict[str, Any]]:
         return rows
 
 
-def _validate_saved_decisions(saved, all_items, names):
+def _validate_saved_decisions(saved, all_items, names, background_sha256):
     if not isinstance(saved, dict) or type(saved.get("version")) is not int or saved["version"] != 1:
         raise ValueError("invalid merge decision file")
+    if "background_sha256" not in saved:
+        raise ValueError("decision file is missing background_sha256; regenerate it with a dry run "
+                         "using the intended target_background")
+    if saved["background_sha256"] != background_sha256:
+        raise ValueError("decision file does not match target_background; use the original "
+                         "target_background or regenerate the file with a dry run")
     if saved.get("libraries") != names:
         raise ValueError("decision file does not match library names")
     if not isinstance(saved.get("decisions"), list):
@@ -112,10 +121,10 @@ def _metadata(item):
     return {key: item.get(key) for key in ("keywords", "context", "tags", "category")}
 
 
-def _llm_json(controller, prompt, properties, required):
+def _llm_json(controller, prompt, properties, required, *, background):
     schema = {"type": "object", "properties": properties, "required": required,
               "additionalProperties": False}
-    raw = controller.llm.get_completion(prompt, {
+    raw = controller.llm.get_completion(with_library_background(prompt, background), {
         "type": "json_schema", "json_schema": {"name": "merge", "strict": True, "schema": schema}
     }, temperature=0)
     value = json.loads(raw)
@@ -124,7 +133,7 @@ def _llm_json(controller, prompt, properties, required):
     return value
 
 
-def _classify(controller, left, right, related, link_condition_prompt=""):
+def _classify(controller, left, right, related, link_condition_prompt="", *, background):
     prompt = f"""Classify the relationship between two memories. Return only JSON.
 Allowed relation values: duplicate, related, conflict, none.
 Do not call memories duplicate when their facts differ by time, condition, project, or scope."""
@@ -141,10 +150,10 @@ Custom link condition: {json.dumps(link_condition_prompt, ensure_ascii=False)}""
 Memory A: {json.dumps(left, ensure_ascii=False)}
 Memory B: {json.dumps(right, ensure_ascii=False)}
 Related context: {json.dumps(related, ensure_ascii=False)}"""
-    return _llm_json(controller, prompt, properties, list(properties))
+    return _llm_json(controller, prompt, properties, list(properties), background=background)
 
 
-def _rewrite_duplicate(controller, items, related):
+def _rewrite_duplicate(controller, items, related, *, background):
     prompt = f"""Create one canonical memory from these duplicate memories. Preserve only facts supported
 by the inputs. Use related memories as context. Return JSON. The category must be supplied unchanged
 by the caller and is not part of your response.
@@ -155,10 +164,10 @@ Related memories: {json.dumps(related, ensure_ascii=False)}"""
         "keywords": {"type": "array", "items": {"type": "string"}},
         "tags": {"type": "array", "items": {"type": "string"}},
         "reason": {"type": "string"},
-    }, ["content", "context", "keywords", "tags", "reason"])
+    }, ["content", "context", "keywords", "tags", "reason"], background=background)
 
 
-def _rewrite_conflict(controller, left, right, related):
+def _rewrite_conflict(controller, left, right, related, *, background):
     prompt = f"""Rewrite both conflicting memories so their differing scope, conditions, or time are clear.
 Return two memories, never merge or delete either one, and do not invent facts. Category is immutable and
 must not be returned. Related memories are only context.
@@ -173,7 +182,7 @@ Related memories: {json.dumps(related, ensure_ascii=False)}"""
     return _llm_json(controller, prompt,
                      {"memory_a": item_schema, "memory_b": item_schema,
                       "summary": {"type": "string"}},
-                     ["memory_a", "memory_b", "summary"])
+                     ["memory_a", "memory_b", "summary"], background=background)
 
 
 def _load_controller(kwargs):
@@ -184,19 +193,25 @@ def _decisions_path(path):
     return str(path) if path else None
 
 
-def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
+def merge_memory_libraries(source_a, source_b, target, *, target_background: str, dry_run=False,
                            decisions_path=None, llm=None, top_k=5,
                            llm_kwargs=None, library_names=("a", "b"),
                            link_condition_prompt: Optional[str] = None):
     """Merge exactly two SQLite memory databases.
 
-    ``dry_run`` writes a decision file.  Passing that file on a later run reuses
-    its decisions after validating source fingerprints.
+    ``target_background`` must be nonempty. It provides context for all merge
+    LLM calls and is stored in the output library.
+    ``dry_run`` writes a decision file. Passing that file on a later run reuses
+    its decisions after validating source fingerprints and the background hash.
     ``link_condition_prompt`` adds a model-evaluated condition for new cross-library
     links on freshly classified pairs; reused decisions are not re-evaluated.
     ``llm_kwargs`` are passed to the LLM controller (e.g. ``config_path``)
     unless an existing controller is supplied as ``llm``.
     """
+    target_background = normalize_background(target_background)
+    if not target_background:
+        raise ValueError("target_background must not be empty")
+    background_sha256 = hashlib.sha256(target_background.encode("utf-8")).hexdigest()
     if link_condition_prompt is not None and not isinstance(link_condition_prompt, str):
         raise TypeError("link_condition_prompt must be a string or None")
     link_condition_prompt = (link_condition_prompt or "").strip()
@@ -235,7 +250,7 @@ def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
             raise ValueError("invalid merge decision file")
         if saved.get("fingerprints") != fingerprint or saved.get("version") != 1:
             raise ValueError("decision file does not match source databases")
-        _validate_saved_decisions(saved, all_items, names)
+        _validate_saved_decisions(saved, all_items, names, background_sha256)
 
     # A reviewed decision file skips classification, but final merge still needs
     # the LLM for canonical duplicate generation and conflict rewriting.
@@ -275,7 +290,8 @@ def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
         elif controller:
             try:
                 decision = _classify(controller, by_key[candidate["pair"][0]],
-                                     by_key[candidate["pair"][1]], [], link_condition_prompt)
+                                      by_key[candidate["pair"][1]], [], link_condition_prompt,
+                                      background=target_background)
                 decision["decision_source"] = "llm"
             except Exception as exc:
                 decision = {"relation": "none", "confidence": 0,
@@ -291,7 +307,8 @@ def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
         decisions.append({**decision, **candidate})
 
     document = {"version": 1, "fingerprints": fingerprint, "libraries": names,
-                "decisions": decisions, "generated_at": _now()}
+                "background_sha256": background_sha256, "decisions": decisions,
+                "generated_at": _now()}
     if decision_file:
         with open(decision_file, "w", encoding="utf-8") as stream:
             json.dump(document, stream, ensure_ascii=False, indent=2)
@@ -339,7 +356,8 @@ def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
                                    set(d["pair"]).issubset(set(group))), None)
         if len(group) > 1 and controller and duplicate_decision:
             try:
-                rewritten = _rewrite_duplicate(controller, [by_key[key] for key in group], [])
+                rewritten = _rewrite_duplicate(controller, [by_key[key] for key in group], [],
+                                               background=target_background)
                 base.update({key: rewritten[key] for key in ("content", "context", "keywords", "tags")})
                 base["_rewrite"] = {"status": "complete", "reason": rewritten["reason"]}
             except Exception as exc:
@@ -356,7 +374,8 @@ def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
             if final_id[left["source_key"]] == final_id[right["source_key"]]:
                 continue
             try:
-                rewritten = _rewrite_conflict(controller, left, right, [])
+                rewritten = _rewrite_conflict(controller, left, right, [],
+                                              background=target_background)
                 # Validate both patches before applying either one.
                 patches = [{field: rewritten[name][field]
                             for field in ("content", "context", "keywords", "tags")}
@@ -369,10 +388,11 @@ def merge_memory_libraries(source_a, source_b, target, *, dry_run=False,
                 for key in decision["pair"]:
                     next(x for x in output if x["id"] == final_id[key])["_rewrite"] = {
                         "status": "pending", "reason": str(exc)}
-    return _write_output(target, output, all_items, decisions, final_id, document)
+    return _write_output(target, output, all_items, decisions, final_id, document,
+                         target_background=target_background)
 
 
-def _write_output(target, output, all_items, decisions, final_id, document):
+def _write_output(target, output, all_items, decisions, final_id, document, *, target_background):
     # Schema is intentionally self-contained so merging does not instantiate an LLM-backed system.
     os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
     temp = target + ".tmp-" + uuid.uuid4().hex
@@ -402,6 +422,8 @@ def _write_output(target, output, all_items, decisions, final_id, document):
           right_key TEXT NOT NULL, relation TEXT NOT NULL, confidence REAL NOT NULL, reason TEXT,
           decision_json TEXT NOT NULL, created_at TEXT NOT NULL);
         """)
+        ensure_library_settings(db)
+        write_background(db, target_background)
         by_key = {x["source_key"]: x for x in all_items}
         for item in output:
             # Keep the column list explicit: merged databases have the three

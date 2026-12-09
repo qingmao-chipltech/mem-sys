@@ -68,6 +68,12 @@ should_evolve, processed = memory.process_memory(
 - `timestamp`、`last_accessed` 默认是创建对象时的本地时间字符串（`YYYYMMDDHHMM`，精确到分钟）。
 - `retrieval_count` 默认为 `0`，`evolution_history` 默认为 `[]`。当前实现不会在读取或检索时自动维护 `retrieval_count`、`last_accessed`，也不会自动记录演化历史。
 
+## 库级背景
+
+`get_background()` 返回 SQLite 中的背景，未设置时返回 `""`。`set_background(text)` 只接受字符串，去除首尾空白、保留内部换行，最多 4,000 字符。传入 `""` 或纯空白可清空。修改从下一次操作生效，不请求模型、不刷新索引、不重写历史笔记或链接。
+
+非空背景会作为解释材料进入笔记与查询的元数据提取、记忆演化及自动建链判断；不进入健康检查、BM25 索引或原始检索查询，也不代替 `link_condition_prompt`。同一次新增的提取和演化使用同一份背景。
+
 ## 合并两个记忆库
 
 ```python
@@ -75,6 +81,7 @@ from agentic_memory import merge_memory_libraries
 
 result = merge_memory_libraries(
     "a.db", "b.db", "merged.db",
+    target_background="本库汇总 VLIW 排布优化经验。slot 指指令发射槽。",
     link_condition_prompt="仅当两条记忆属于同一项目时才建立链接。",
 )
 ```
@@ -83,7 +90,9 @@ result = merge_memory_libraries(
 
 `link_condition_prompt` 默认为 `None`；空白字符串等同于不传。设置后，模型在判断关系类型的同时返回布尔值 `create_link`。只有关系为 `related` 或 `conflict` 且 `create_link` 为 `true` 时才会创建跨库双向链接。该提示词由模型判断，不是本地过滤器；结果中的 `related` 和 `conflict` 计数仍表示关系判定数，而非链接数。
 
-用 `dry_run=True` 生成决策 JSON，可用 `decisions_path` 指定文件路径（默认是 `<目标路径>.decisions.json`）。正式合并会核对源库指纹、库名、候选 ID 和对应的笔记对；审核时不要更改候选 ID 或笔记对。`create_link: false` 会阻止建链，旧决策缺少 `create_link` 时仍按默认行为处理。若候选范围或建链条件有变化，请重新运行 `dry_run=True`。
+`target_background` 是必填关键字参数，预审及正式合并都要求非空且最多 4,000 字符，不继承源库或当前会话的背景。它用于关系分类、去重和冲突改写，并保存到新库。既有合并调用必须补传该参数。
+
+用 `dry_run=True` 生成决策 JSON，可用 `decisions_path` 指定文件路径（默认是 `<目标路径>.decisions.json`）。文件记录规范化后背景的 SHA-256，不直接写入背景原文。正式合并会核对该摘要、源库指纹、库名、候选 ID 和对应的笔记对；审核时不要更改候选 ID 或笔记对。`create_link: false` 会阻止建链；缺少 `create_link` 时仍按默认行为处理。背景摘要缺失或不匹配时拒绝复用。若背景、候选范围或建链条件有变化，请重新运行 `dry_run=True`。
 
 ## 查询接口
 
@@ -122,7 +131,7 @@ for hit in memory.search_agentic("Python", k=2):
 
 ## 记忆演化何时发生
 
-1. `add_note` 创建笔记并按需调用 `analyze_content` 补全元数据。
+1. `add_note` 创建笔记并按需分析正文以补全元数据。
 2. 在新笔记写入前，用**新笔记的正文**在已有笔记的索引上查找至多 5 条候选。首条笔记或没有命中时跳过演化。
 3. 有候选时才询问 LLM。若返回 `should_evolve=true`，`strengthen` 动作会把建议 ID 添加到新笔记的链接，并替换其标签；`update_neighbor` 动作可以按候选顺序更新历史笔记的上下文和标签，并刷新对应索引。
 4. 在同一个 SQLite 事务中保存新笔记和被修改的历史笔记，提交成功后更新索引。模型演化异常会记录日志，通常不阻止写入；数据库写入失败则回滚并抛出异常。正常返回 ID 不代表模型成功生成了元数据，也不代表一定产生了链接。

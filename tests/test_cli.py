@@ -131,11 +131,14 @@ class TestCLI(unittest.TestCase):
         self.assertFalse(self.db.exists())
 
     def test_merge_passes_custom_link_condition(self):
+        background = self.db.with_name("background.txt")
+        background.write_text("  合并目标背景\n项目术语  \n", encoding="utf-8")
         with patch("agentic_memory.cli.merge_memory_libraries", return_value={}) as merge:
             code, _, errors = self.run_cli("", [
                 "--merge", "a.db", "b.db", "--output", "merged.db",
                 "--dry-run", "--decisions", "review.json",
                 "--config", str(self.config),
+                "--background-file", str(background),
                 "--link-condition", "仅当两条记忆属于同一项目时才建链",
             ])
         self.assertEqual(code, 0)
@@ -143,16 +146,22 @@ class TestCLI(unittest.TestCase):
         merge.assert_called_once_with(
             "a.db", "b.db", "merged.db", dry_run=True, decisions_path="review.json",
             link_condition_prompt="仅当两条记忆属于同一项目时才建链",
+            target_background="合并目标背景\n项目术语",
             llm_kwargs={"config_path": self.config},
         )
 
     def test_interactive_merge_inherits_and_overrides_link_condition(self):
+        background = self.db.with_name("target background.txt")
+        background.write_text("交互合并背景", encoding="utf-8")
         with patch("agentic_memory.cli.merge_memory_libraries", return_value={}) as merge:
             code, output, errors = self.run_cli(
                 'help merge\n'
-                'merge "source a.db" b.db --output merged.db --dry-run --decisions review.json\n'
-                'merge "source a.db" b.db --output merged.db --link-condition "仅限同一项目"\n'
-                'merge "source a.db" b.db --output merged.db --link-condition ""\n'
+                f'merge "source a.db" b.db --output merged.db --background-file "{background}" '
+                '--dry-run --decisions review.json\n'
+                f'merge "source a.db" b.db --output merged.db --background-file "{background}" '
+                '--link-condition "仅限同一项目"\n'
+                f'merge "source a.db" b.db --output merged.db --background-file "{background}" '
+                '--link-condition ""\n'
                 'list\nexit\n',
                 ["--db-path", str(self.db), "--config", str(self.config),
                  "--link-condition", "会话默认规则"],
@@ -165,16 +174,58 @@ class TestCLI(unittest.TestCase):
         for call, rule in zip(merge.call_args_list, ("会话默认规则", "仅限同一项目", "")):
             self.assertEqual(call.args, ("source a.db", "b.db", "merged.db"))
             self.assertEqual(call.kwargs["link_condition_prompt"], rule)
+            self.assertEqual(call.kwargs["target_background"], "交互合并背景")
             self.assertIs(call.kwargs["llm"], self.controller.return_value)
         self.assertTrue(merge.call_args_list[0].kwargs["dry_run"])
         self.assertEqual(merge.call_args_list[0].kwargs["decisions_path"], "review.json")
 
     def test_interactive_merge_error_does_not_end_session(self):
-        code, output, errors = self.run_cli(
-            'merge missing-a.db missing-b.db --output merged.db\nlist\nexit\n')
+        with AgenticMemorySystem(db_path=self.db) as memory:
+            memory.set_background("会话背景不能作为目标背景")
+        with patch("agentic_memory.cli.merge_memory_libraries") as merge:
+            code, output, errors = self.run_cli(
+                'merge missing-a.db missing-b.db --output merged.db\nlist\nexit\n')
         self.assertEqual(code, 0)
         self.assertIn("操作失败", errors)
+        self.assertIn("--background-file", errors)
         self.assertIn("当前页没有记忆", output)
+        merge.assert_not_called()
+
+    def test_background_show_set_and_clear(self):
+        background = self.db.with_name("background.txt")
+        background.write_text("项目背景\n", encoding="utf-8")
+        code, output, errors = self.run_cli(f'background set --file "{background}"\n'
+                                            'background show\nexit\n')
+        self.assertEqual(code, 0)
+        self.assertEqual(errors, "")
+        self.assertIn("项目背景", output)
+        with AgenticMemorySystem(db_path=self.db) as memory:
+            self.assertEqual(memory.get_background(), "项目背景")
+        code, output, errors = self.run_cli('background clear\nbackground show\nexit\n')
+        self.assertEqual(code, 0)
+        self.assertEqual(errors, "")
+        self.assertNotIn("项目背景", output)
+        with AgenticMemorySystem(db_path=self.db) as memory:
+            self.assertEqual(memory.get_background(), "")
+
+    def test_merge_requires_nonempty_utf8_background_file(self):
+        args = ["--merge", "a.db", "b.db", "--output", "merged.db"]
+        with patch("agentic_memory.cli.merge_memory_libraries") as merge:
+            errors = io.StringIO()
+            with redirect_stderr(errors), self.assertRaises(SystemExit) as exc:
+                main(args)
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("--background-file", errors.getvalue())
+        merge.assert_not_called()
+
+        background = self.db.with_name("invalid-background.txt")
+        for data, message in ((b" \n", "不能为空"), (b"\xff", "UTF-8"), (b"x" * 4001, "4000")):
+            with self.subTest(message=message), patch("agentic_memory.cli.merge_memory_libraries") as merge:
+                background.write_bytes(data)
+                code, _, errors = self.run_cli("", [*args, "--background-file", str(background)])
+                self.assertEqual(code, 1)
+                self.assertIn(message, errors)
+                merge.assert_not_called()
 
     def test_module_entry_point_requires_api_key(self):
         env = dict(os.environ, AGENTIC_MEMORY_DB_PATH=str(self.db))

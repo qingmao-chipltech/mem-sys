@@ -75,7 +75,7 @@ uv run --locked agentic-memory --db-path ./memory.db
 
 Run `help` at the `memory>` prompt. Use ↑ / ↓ to recall commands from the current session. See the [CLI guide](docs/README.md#交互式命令行) for examples.
 
-To merge two SQLite memory libraries, run `help merge` in the interactive shell or use `from agentic_memory import merge_memory_libraries` in Python. `AgenticMemorySystem`, `MemoryNote`, and `merge_memory_libraries` are public imports. Links are stored authoritatively in `memory_links` and mirrored to `memories.links`; invalid targets are dropped with a warning. Both merge interfaces support a [custom condition for new cross-library links](docs/README.md#合并两个-sqlite-记忆库).
+To merge two SQLite memory libraries, run `help merge` in the interactive shell or use `from agentic_memory import merge_memory_libraries` in Python. Both interfaces require an explicit nonempty target library background (`--background-file` or `target_background`), including for dry runs, and support a [custom condition for new cross-library links](docs/README.md#合并两个-sqlite-记忆库). `AgenticMemorySystem`, `MemoryNote`, and `merge_memory_libraries` are public imports. Links are stored authoritatively in `memory_links` and mirrored to `memories.links`; invalid targets are dropped with a warning.
 
 ### Python Usage Examples 💡
 
@@ -198,6 +198,8 @@ Use `update()` to save edits; changing an object returned by `read()` does not
 write to SQLite. Close the instance when finished, or use a `with` block as shown.
 Each instance has its own search index; if another instance writes to the same
 file, call `consolidate_memories()` to refresh it. Use one writer per file.
+
+Use `memory.set_background(text)` to store library-wide terminology and scope for model-assisted metadata extraction and evolution. `memory.get_background()` returns an empty string when unset; `memory.set_background("")` clears it. This does not re-index or rewrite existing notes. Nonempty background is sent to the configured model, so do not store secrets in it.
 
 #### File-based LLM configuration
 

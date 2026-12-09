@@ -5,6 +5,8 @@ from datetime import datetime
 from .llm_controller import LLMController
 from .retrievers import BM25Retriever
 from .link_storage import LINK_SCHEMA_VERSION, parse_legacy_links
+from .library_settings import (ensure_library_settings, normalize_background, read_background,
+                               with_library_background, write_background)
 import json
 import logging
 import os
@@ -192,6 +194,7 @@ class AgenticMemorySystem:
                         self._db.execute(f"ALTER TABLE memories ADD COLUMN {column} TEXT")
                 self._ensure_link_constraints()
                 self._repair_link_storage(import_legacy=import_legacy)
+                ensure_library_settings(self._db)
                 if version < LINK_SCHEMA_VERSION:
                     self._db.execute(f"PRAGMA user_version = {LINK_SCHEMA_VERSION}")
             self.consolidate_memories()
@@ -385,7 +388,17 @@ class AgenticMemorySystem:
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
         
-    def _extract_metadata(self, text: str, *, query: bool) -> Dict[str, Any]:
+    def get_background(self) -> str:
+        """Read the stored background for this library, or an empty string."""
+        return read_background(self._db)
+
+    def set_background(self, background: str) -> None:
+        """Replace the stored background; an empty or blank string clears it."""
+        background = normalize_background(background)
+        with self._db:
+            write_background(self._db, background)
+
+    def _extract_metadata(self, text: str, *, query: bool, background: str) -> Dict[str, Any]:
         task = ("Extract metadata describing the memory the search query is looking for."
                 if query else "Extract metadata describing the memory note.")
         category_instruction = "\n- category: one short label for the primary domain or type" if query else ""
@@ -405,14 +418,17 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
         if query:
             properties["category"] = {"type": "string"}
         try:
-            response = self.llm_controller.llm.get_completion(prompt, response_format={
-                "type": "json_schema", "json_schema": {
-                    "name": "memory_metadata", "schema": {
-                        "type": "object", "properties": properties,
-                        "required": list(properties), "additionalProperties": False,
+            response = self.llm_controller.llm.get_completion(
+                with_library_background(prompt, background),
+                response_format={
+                    "type": "json_schema", "json_schema": {
+                        "name": "memory_metadata", "schema": {
+                            "type": "object", "properties": properties,
+                            "required": list(properties), "additionalProperties": False,
+                        },
                     },
                 },
-            })
+            )
             data = json.loads(response)
             if not isinstance(data, dict):
                 raise ValueError("expected a JSON object")
@@ -432,13 +448,16 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
 
     def analyze_content(self, content: str) -> Dict[str, Any]:
         """Extract structured metadata for a note using the configured LLM."""
-        fields = self._extract_metadata(content, query=False)
+        return self._analyze_content(content, self.get_background())
+
+    def _analyze_content(self, content: str, background: str) -> Dict[str, Any]:
+        fields = self._extract_metadata(content, query=False, background=background)
         fields["context"] = fields["context"] or "General"
         return fields
 
     def analyze_query(self, query: str) -> Dict[str, Any]:
         """Extract context, keywords, tags and category for a search query."""
-        return self._extract_metadata(query, query=True)
+        return self._extract_metadata(query, query=True, background=self.get_background())
 
     def add_note(self, content: str, time: str = None,
                  link_condition_prompt: Optional[str] = None, **kwargs) -> str:
@@ -447,10 +466,11 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
         if time is not None:
             kwargs['timestamp'] = time
         note = MemoryNote(content=content, **kwargs)
+        background = self.get_background()
         
         # Fill missing context, keywords, and tags; category is set by the caller only.
         if not note.keywords or note.context == "General" or not note.tags:
-            analysis = self.analyze_content(content)
+            analysis = self._analyze_content(content, background)
             if not note.keywords:
                 note.keywords = analysis.get("keywords", [])
             if note.context == "General":
@@ -458,7 +478,8 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
             if not note.tags:
                 note.tags = analysis.get("tags", [])
         
-        evo_label, note, neighbors = self._prepare_evolution(note, link_condition_prompt)
+        evo_label, note, neighbors = self._prepare_evolution(
+            note, link_condition_prompt, background=background)
         self._store_notes([*neighbors, note])
         
         if evo_label == True:
@@ -698,13 +719,14 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
         Returns:
             Tuple[bool, MemoryNote]: (should_evolve, processed_note)
         """
-        evolved, note, neighbors = self._prepare_evolution(note, link_condition_prompt)
+        evolved, note, neighbors = self._prepare_evolution(
+            note, link_condition_prompt, background=self.get_background())
         if neighbors:
             self._store_notes(neighbors)
         return evolved, note
 
     def _prepare_evolution(self, note: MemoryNote,
-                           link_condition_prompt: Optional[str] = None
+                           link_condition_prompt: Optional[str] = None, *, background: str
                            ) -> Tuple[bool, MemoryNote, List[MemoryNote]]:
         """Evaluate evolution before opening a SQLite write transaction."""
         neighbors = {}
@@ -740,7 +762,7 @@ Input: {json.dumps(text, ensure_ascii=False)}"""
             
             try:
                 response = self.llm_controller.llm.get_completion(
-                    prompt,
+                    with_library_background(prompt, background),
                     response_format={"type": "json_schema", "json_schema": {
                         "name": "response",
                         "schema": {

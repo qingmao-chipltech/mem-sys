@@ -10,8 +10,9 @@ from pathlib import Path
 from prompt_toolkit import PromptSession
 from prompt_toolkit.history import InMemoryHistory
 
-from .memory_system import AgenticMemorySystem
 from . import merge_memory_libraries
+from .library_settings import normalize_background
+from .memory_system import AgenticMemorySystem
 
 
 class CommandParser(argparse.ArgumentParser):
@@ -50,10 +51,23 @@ def _link_ids(value):
     return ids
 
 
-def _merge_options(parser, *, output_required=False):
-    parser.add_argument("--output", required=output_required, help="融合目标数据库路径")
+def _merge_options(parser, *, required=False):
+    parser.add_argument("--output", required=required, help="融合目标数据库路径")
     parser.add_argument("--dry-run", action="store_true", help="只生成可编辑融合决策")
     parser.add_argument("--decisions", help="融合决策 JSON 文件路径")
+    parser.add_argument("--background-file", type=Path, required=required,
+                        help="目标记忆库背景文件（UTF-8，融合时必需）")
+
+
+def _read_background_file(path, *, nonempty=False):
+    try:
+        background = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"无法读取 UTF-8 背景文件：{path}: {exc}") from exc
+    background = normalize_background(background)
+    if nonempty and not background:
+        raise ValueError("--background-file 指定的背景不能为空")
+    return background
 
 
 def _command_parser():
@@ -86,10 +100,17 @@ def _command_parser():
 
     commands.add_parser("show", help="按 ID 查看完整记忆").add_argument("id")
     commands.add_parser("delete", help="按 ID 删除记忆（需确认）").add_argument("id")
+    background = commands.add_parser("background", help="查看或设置记忆库背景")
+    background_commands = background.add_subparsers(dest="background_command", required=True,
+                                                     metavar="操作")
+    background_commands.add_parser("show", help="查看当前记忆库背景")
+    set_background = background_commands.add_parser("set", help="从 UTF-8 文件设置背景")
+    set_background.add_argument("--file", type=Path, required=True, help="UTF-8 背景文件")
+    background_commands.add_parser("clear", help="清除当前记忆库背景")
     merge = commands.add_parser("merge", help="将两个 SQLite 记忆库合并到一个新文件")
     merge.add_argument("source_a", metavar="SOURCE_A", help="第一个源数据库")
     merge.add_argument("source_b", metavar="SOURCE_B", help="第二个源数据库")
-    _merge_options(merge, output_required=True)
+    _merge_options(merge, required=True)
     merge.add_argument("--link-condition", dest="link_condition_prompt",
                        help="本次合并的跨库建链条件；不传时使用会话默认值")
     return parser
@@ -104,6 +125,7 @@ def _preview(content):
 def _run_command(memory, args):
     command = args.command
     if command == "merge":
+        background = _read_background_file(args.background_file, nonempty=True)
         rule = args.link_condition_prompt
         if rule is None:
             rule = memory.link_condition_prompt
@@ -111,8 +133,18 @@ def _run_command(memory, args):
             args.source_a, args.source_b, args.output, dry_run=args.dry_run,
             decisions_path=args.decisions, llm=memory.llm_controller,
             link_condition_prompt=rule,
+            target_background=background,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif command == "background":
+        if args.background_command == "show":
+            print(memory.get_background())
+        elif args.background_command == "set":
+            memory.set_background(_read_background_file(args.file))
+            print("已设置记忆库背景。")
+        else:
+            memory.set_background("")
+            print("已清除记忆库背景。")
     elif command in ("add", "update"):
         fields = {key: value for key, value in vars(args).items()
                   if key not in ("command", "id") and value is not None}
@@ -207,10 +239,14 @@ def main(argv=None):
     if args.merge:
         if not args.output:
             parser.error("--merge 必须同时指定 --output")
+        if args.background_file is None:
+            parser.error("--merge 必须同时指定 --background-file")
         try:
+            background = _read_background_file(args.background_file, nonempty=True)
             result = merge_memory_libraries(
                 *args.merge, args.output, dry_run=args.dry_run, decisions_path=args.decisions,
                 link_condition_prompt=args.link_condition_prompt,
+                target_background=background,
                 llm_kwargs={"config_path": args.config} if args.config is not None else None,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -112,13 +112,15 @@ class MergeRegressionTest(unittest.TestCase):
         decisions = Path(self.tmp.name) / "decisions.json"
         decisions.write_text("not json", encoding="utf-8")
         with self.assertRaises((ValueError, json.JSONDecodeError)):
-            merge_memory_libraries(self.a, self.b, self.out, decisions_path=decisions)
+            merge_memory_libraries(self.a, self.b, self.out, decisions_path=decisions,
+                                   target_background="Merged test library")
         decisions.write_text(json.dumps({"version": 1, "libraries": ["a", "b"],
                                          "decisions": [{"candidate_id": "wrong",
                                          "pair": ["a:a", "b:b"], "relation": "none",
                                          "confidence": 0}]}), encoding="utf-8")
         with self.assertRaises(ValueError):
-            merge_memory_libraries(self.a, self.b, self.out, decisions_path=decisions)
+            merge_memory_libraries(self.a, self.b, self.out, decisions_path=decisions,
+                                   target_background="Merged test library")
 
     def test_merge_reads_legacy_links_without_writing_source_or_trusting_stale_cache(self):
         with sqlite3.connect(self.a) as db:
@@ -133,7 +135,8 @@ class MergeRegressionTest(unittest.TestCase):
             """)
         self.make_db(self.b, [("unrelated", "b")])
         before = self.a.read_bytes()
-        result = merge_memory_libraries(self.a, self.b, self.out, llm=Mock())
+        result = merge_memory_libraries(self.a, self.b, self.out, llm=Mock(),
+                                        target_background="Merged test library")
         self.assertEqual(result["imported_legacy_links"], 1)
         self.assertEqual(self.a.read_bytes(), before)
 
@@ -143,7 +146,8 @@ class MergeRegressionTest(unittest.TestCase):
         controller = Mock()
         controller.llm.get_completion.return_value = json.dumps({
             "relation": "duplicate", "confidence": 1.0, "reason": "same"})
-        result = merge_memory_libraries(self.a, self.b, self.out, llm=controller)
+        result = merge_memory_libraries(self.a, self.b, self.out, llm=controller,
+                                        target_background="Merged test library")
         self.assertGreaterEqual(result["skipped_self_links"], 0)
         with sqlite3.connect(self.out) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM memory_links WHERE source_id=target_id").fetchone()[0], 0)
@@ -155,6 +159,7 @@ class MergeRegressionTest(unittest.TestCase):
         self.make_db(self.b, [("different", "b")])
         with patch("agentic_memory.merge.os.replace", side_effect=OSError("disk full")):
             with self.assertRaisesRegex(OSError, "disk full"):
-                merge_memory_libraries(self.a, self.b, self.out, llm=Mock())
+                merge_memory_libraries(self.a, self.b, self.out, llm=Mock(),
+                                       target_background="Merged test library")
         self.assertFalse(self.out.exists())
         self.assertEqual(list(Path(self.tmp.name).glob("out.db.tmp-*")), [])

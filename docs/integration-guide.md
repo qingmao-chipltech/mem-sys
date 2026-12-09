@@ -119,7 +119,7 @@ uv run --locked python memory_example.py delete
 | `memory_get` | `id: string` | `memory.read(note_id)` | 找不到返回 `None`；找到时显式选取 `id`、`content`、`context`、`keywords`、`tags` 等字段序列化。 |
 | `memory_update` | `id: string` 和允许修改的字段 | `memory.update(note_id, **patch)` | 找不到返回 `False`；不重新调用 LLM。宿主应拒绝未知字段，不依赖库静默忽略。 |
 | `memory_delete` | `id: string` | `memory.delete(note_id)` | 找不到返回 `False`；会清理关系表及同步缓存中的相关链接。 |
-| `memory_merge` | 两个源库和一个目标库的业务 ID，可选 `link_condition_prompt: string`、`dry_run: boolean` | `merge_memory_libraries(a_path, b_path, target_path, link_condition_prompt=..., dry_run=...)` | 根据 `dry_run` 返回可审核的决策或正式合并摘要。不修改源库；目标库必须尚不存在；正式结果包含 legacy、孤儿和自链接跳过统计。 |
+| `memory_merge` | 两个源库和一个目标库的业务 ID，必填非空 `target_background: string`，可选 `link_condition_prompt: string`、`dry_run: boolean` | `merge_memory_libraries(a_path, b_path, target_path, target_background=..., link_condition_prompt=..., dry_run=...)` | 根据 `dry_run` 返回可审核的决策或正式合并摘要。不修改源库；目标库必须尚不存在；正式结果包含 legacy、孤儿和自链接跳过统计。 |
 
 `search()` 的每条结果是包含 `id`、`content`、`context`、`keywords`、`tags`、`category`、`score` 的字典。`score` 是当前语料上的 BM25 排序分数，不是置信度。若要沿链接补充上下文，可改用 `search_agentic(query, k=...)`；它先返回直接命中，剩余名额补充一跳链接，链接结果以 `is_neighbor=True` 标记且**没有** `score`。详细字段和兼容文本接口见 [API 参考](api.md#查询接口)。
 
@@ -127,7 +127,9 @@ uv run --locked python memory_example.py delete
 
 如果宿主项目希望统一控制建链规则，可以在创建实例时传入 `link_condition_prompt`；如果不同业务请求需要不同规则，则把它作为 `memory_add` 的可选字段逐次传入。宿主应限制提示词长度，并将其作为策略配置处理，不要直接把不可信用户输入当作系统级规则。该字段不会持久化到笔记，后续新增请求仍需重新传入或使用实例默认值。
 
-合并是独立的管理操作：用 `from agentic_memory import merge_memory_libraries` 导入，显式传入本次合并的建链规则，不继承 `memory_add` 的实例默认值。宿主应先鉴权，再将库 ID 和审核记录 ID 映射到受控的数据库及决策文件路径，不接受调用方提供的任意路径。模型可能收到两个源库中的候选笔记及其元数据。参数和决策复用规则见 [合并 API](api.md#合并两个记忆库)。
+库级 `background` 是项目范围和术语等解释材料，独立于建链规则。宿主只应允许获得库级管理权限的调用方通过 `set_background(text)` 修改（用 `""` 清空）；远程模型可能收到这段背景，不要把密钥或其他敏感数据放入其中。
+
+合并是独立的管理操作：用 `from agentic_memory import merge_memory_libraries` 导入。所有合并（含预审）必须显式提供非空目标库背景，既有工具契约也需同步升级。可显式传入本次合并的建链规则，不继承 `memory_add` 的实例默认值。宿主应先鉴权，再将库 ID 和审核记录 ID 映射到受控的数据库及决策文件路径，不接受调用方提供的任意路径。模型可能收到目标库背景以及两个源库中的候选笔记及其元数据。参数和决策复用规则见 [合并 API](api.md#合并两个记忆库)。
 
 ## 5. 上线前检查
 

@@ -95,6 +95,10 @@ memory.close()  # 也可使用 with AgenticMemorySystem(...) as memory:
 
 配置好真实后端后，可按 [LLM 配置说明](../config/README.md#验证真实-llm) 验证首条笔记的元数据提取。
 
+## 库级背景
+
+`background` 随 SQLite 文件保存，默认为空。交互会话可使用 `background show`、`background set --file ./background.md`（UTF-8）和 `background clear`。Python 可用 `get_background()` 读取、`set_background(text)` 修改、`set_background("")` 清空。修改只影响之后的 LLM 请求，不回写旧笔记或链接。远程模型会收到背景，请勿写入密钥或不宜外发的信息。
+
 ## 合并两个 SQLite 记忆库
 
 合并将两个源库写入一个新数据库，不修改源库。`--link-condition` 让模型只在满足指定条件时为 `related` 或 `conflict` 的跨库候选对新建双向链接；它不改变候选召回、去重、冲突改写或源库已有链接。
@@ -102,7 +106,7 @@ memory.close()  # 也可使用 with AgenticMemorySystem(...) as memory:
 在 `memory>` 提示符下，可用 `help merge` 查看参数，也可用 `help add` / `help update` 查看 `--links`。合并沿用当前会话的 LLM 配置，不会切换当前打开的数据库：
 
 ```text
-merge a.db b.db --output merged.db --link-condition "仅当两条记忆属于同一项目时才建立链接。"
+merge a.db b.db --output merged.db --background-file ./background.md --link-condition "仅当两条记忆属于同一项目时才建立链接。"
 ```
 
 省略 `--link-condition` 时继承启动会话时设置的默认规则；用 `--link-condition ""` 可对本次合并禁用该规则。若没有设置默认规则，则按原有方式建链。
@@ -112,10 +116,11 @@ merge a.db b.db --output merged.db --link-condition "仅当两条记忆属于同
 
 ```bash
 uv run --locked agentic-memory --merge a.db b.db --output merged.db \
+  --background-file ./background.md \
   --link-condition '仅当两条记忆属于同一项目时才建立链接。'
 ```
 
-非交互模式可用 `--config ./memory-llm.json` 指定 LLM 配置。两种模式都支持加 `--dry-run --decisions review.json` 先生成决策。检查或修改 `create_link` 后，去掉 `--dry-run` 并用同一个 `--decisions review.json` 执行合并。复用的决策不会因传入新的建链条件而重新判断；如需更换规则，请重新运行 `--dry-run`。详见 [合并 API](api.md#合并两个记忆库)。
+非交互模式可用 `--config ./memory-llm.json` 指定 LLM 配置。两种模式都必须显式提供 `--background-file`，文件内容不得为空；不会从源库或当前会话继承。可加 `--dry-run --decisions review.json` 先生成决策。审核后，去掉 `--dry-run`，提供同一背景和同一个 `--decisions review.json` 执行合并。背景变更或决策来自不含背景摘要的旧版本时，必须重新预审。复用的决策不会因传入新的建链条件而重新判断；如需更换规则，请重新运行 `--dry-run`。详见 [合并 API](api.md#合并两个记忆库)。
 
 ## 开发与验证
 
